@@ -682,6 +682,9 @@ final class Player: NSObject, ObservableObject {
             activate()
             av.play()
             PlayTimeStore.shared.record(track.id)
+            if !TuneCatalogID.isSyntheticTrack(track.id) {
+                CatalogLibraryStore.shared.recordRemotePlayTime(track.id)
+            }
             recordCatalogHistory(track)
         }
         audioEffects.setCurrentTrack(track.id, needsProfile: AudioProfileStore.shared.get(track.id) == nil)
