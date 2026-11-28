@@ -1457,23 +1457,17 @@ final class API {
         }
         let catalogEntries = CatalogLibraryStore.shared.historyEntries
         var remoteRows: [(id: String, date: String, source: String?)] = []
-        do {
-            let value = result(try await get("music-history", [("fullModelsCount", includeSources ? "\(limit)" : "0")]))
-            for tab in value["historyTabs"].array {
-                let date = String((tab["date"].string ?? "").prefix(10))
-                for item in tab["items"].array {
-                    let source = Self.historySource(item["context"])
-                    for track in item["tracks"].array {
-                        if let id = track["data"]["itemId"]["trackId"].idText {
-                            remoteRows.append((id: id, date: date, source: source))
-                        }
+        let value = result(try await get("music-history", [("fullModelsCount", includeSources ? "\(limit)" : "0")]))
+        for tab in value["historyTabs"].array {
+            let date = String((tab["date"].string ?? "").prefix(10))
+            for item in tab["items"].array {
+                let source = Self.historySource(item["context"])
+                for track in item["tracks"].array {
+                    if let id = track["data"]["itemId"]["trackId"].idText {
+                        remoteRows.append((id: id, date: date, source: source))
                     }
                 }
             }
-        } catch {
-            try Task.checkCancellation()
-            if case APIError.needLogin = error { throw error }
-            if catalogEntries.isEmpty { throw error }
         }
         let merged = Self.mergeCatalogHistory(
             remote: remoteRows,
@@ -1499,7 +1493,7 @@ final class API {
         catalog: [(id: String, ts: Int64)],
         limit: Int,
         catalogSource: String?,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = TimeZone(secondsFromGMT: 3 * 3600) ?? .current
     ) -> (ids: [String], days: [String: String], sources: [String: String]) {
         guard limit > 0 else { return ([], [:], [:]) }
         let dateFormatter = DateFormatter()
@@ -1528,8 +1522,9 @@ final class API {
             return (ids, days, sources)
         }
 
+        let effectiveCatalog = (limit <= 20 && !remote.isEmpty) ? Array(catalog.prefix(max(1, limit / 2))) : catalog
         var catalogByDate: [String: [String]] = [:]
-        for entry in catalog {
+        for entry in effectiveCatalog {
             let date = dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(entry.ts)))
             catalogByDate[date, default: []].append(entry.id)
         }
