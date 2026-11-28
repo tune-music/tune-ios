@@ -24,6 +24,7 @@ struct CatalogTests {
         try testSyncHistorySectionAndMerge()
         testTimedMergeChronologicalOrder()
         testAudioAnalyzerAndProfileMoods()
+        testChronologicalHistoryMerge()
         print("Catalog unit checks passed")
     }
 
@@ -636,5 +637,38 @@ struct CatalogTests {
 
         let parsed = AudioProfile(json: ["energy": 0.25, "bass": 0.20, "brightness": 0.30, "tempo": 84, "pulse": 0.25, "mood": "sad"])
         assertCheck(parsed?.mood == .sad && parsed?.bass == 0.20, "AudioProfile JSON parse mismatch")
+    }
+
+    private static func testChronologicalHistoryMerge() {
+        let tz = TimeZone(secondsFromGMT: 5 * 3600)!
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let baseTs = Int64(cal.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 1, minute: 0))!.timeIntervalSince1970)
+        // Каталог 00:50 (+05), Яндекс "200" 01:10 (+05), Яндекс "100" сверху от "200" на другой платформе (серверная дата ещё 28 MSK).
+        let merged = CatalogHistoryMerge.merge(
+            remote: [
+                ("100", "2026-11-28", "Поиск"),
+                ("200", "2026-11-28", "Поиск"),
+                ("300", "2026-11-27", "Моя волна"),
+            ],
+            catalog: [("9000000046", baseTs - 600), ("9000000099", baseTs - 190_000)],
+            remoteTimes: ["200": baseTs + 600],
+            limit: 10,
+            catalogSource: "Каталог Tune",
+            timeZone: tz
+        )
+        assertCheck(merged.map(\.id) == ["100", "200", "9000000046", "300", "9000000099"], "History order mismatch: \(merged.map(\.id))")
+        assertCheck(merged[0].date == "2026-11-29" && merged[1].date == "2026-11-29", "Local post-midnight tracks must align to today")
+
+        let manyCat = (1...10).map { (String(format: "90000000%02d", $0), baseTs + Int64($0)) }
+        let home = CatalogHistoryMerge.merge(
+            remote: (1...8).map { (String(1000 + $0), "2026-11-28", "Моя волна") },
+            catalog: manyCat,
+            remoteTimes: ["1001": baseTs + 100],
+            limit: 8,
+            catalogSource: nil,
+            timeZone: tz
+        )
+        assertCheck(home.count == 8 && home.first?.id == "1001" && home.contains { !$0.id.hasPrefix("900000") }, "Home merge balance mismatch")
     }
 }

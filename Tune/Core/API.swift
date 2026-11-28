@@ -1469,11 +1469,33 @@ final class API {
                 }
             }
         }
+        let localTimes = PlayTimeStore.shared.snapshot()
+        let statsTimes: [String: Int64] = await MainActor.run {
+            var map: [String: Int64] = [:]
+            for play in Stats.shared.plays.suffix(500) {
+                let ts = Int64(play.date.timeIntervalSince1970)
+                if let prev = map[play.id] {
+                    if ts > prev { map[play.id] = ts }
+                } else {
+                    map[play.id] = ts
+                }
+            }
+            return map
+        }
+        var remoteTimes = statsTimes
+        for (id, ts) in localTimes {
+            if let prev = remoteTimes[id] {
+                if ts > prev { remoteTimes[id] = ts }
+            } else {
+                remoteTimes[id] = ts
+            }
+        }
         let merged = Self.mergeCatalogHistory(
             remote: remoteRows,
             catalog: catalogEntries,
             limit: limit,
-            catalogSource: includeSources ? "Каталог Tune" : nil)
+            catalogSource: includeSources ? "Каталог Tune" : nil,
+            remoteTimes: remoteTimes)
         var out: [Track] = []
         for chunk in merged.ids.chunked(150) {
             out += try await tracks(ids: chunk)
@@ -1493,61 +1515,25 @@ final class API {
         catalog: [(id: String, ts: Int64)],
         limit: Int,
         catalogSource: String?,
-        timeZone: TimeZone = TimeZone(secondsFromGMT: 3 * 3600) ?? .current
+        timeZone: TimeZone = .current,
+        remoteTimes: [String: Int64] = [:]
     ) -> (ids: [String], days: [String: String], sources: [String: String]) {
-        guard limit > 0 else { return ([], [:], [:]) }
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = timeZone
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-
+        let rows = CatalogHistoryMerge.merge(
+            remote: remote,
+            catalog: catalog,
+            remoteTimes: remoteTimes,
+            limit: limit,
+            catalogSource: catalogSource,
+            timeZone: timeZone
+        )
         var ids: [String] = []
         var days: [String: String] = [:]
         var sources: [String: String] = [:]
-        var seen = Set<String>()
-
-        func appendEntry(id: String, date: String, source: String?) -> Bool {
-            guard ids.count < limit else { return false }
-            guard seen.insert(id).inserted else { return true }
-            ids.append(id)
-            if !date.isEmpty { days[id] = dayName(date) }
-            if let source { sources[id] = source }
-            return true
-        }
-
-        if catalog.isEmpty {
-            for row in remote {
-                if !appendEntry(id: row.id, date: row.date, source: row.source) { break }
-            }
-            return (ids, days, sources)
-        }
-
-        let effectiveCatalog = (limit <= 20 && !remote.isEmpty) ? Array(catalog.prefix(max(1, limit / 2))) : catalog
-        var catalogByDate: [String: [String]] = [:]
-        for entry in effectiveCatalog {
-            let date = dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(entry.ts)))
-            catalogByDate[date, default: []].append(entry.id)
-        }
-        var remoteByDate: [String: [(id: String, source: String?)]] = [:]
-        var undated: [(id: String, source: String?)] = []
-        for row in remote {
-            if row.date.isEmpty {
-                undated.append((row.id, row.source))
-            } else {
-                remoteByDate[row.date, default: []].append((row.id, row.source))
-            }
-        }
-        let sortedDates = Set(catalogByDate.keys).union(remoteByDate.keys).sorted(by: >)
-        for date in sortedDates {
-            for id in catalogByDate[date] ?? [] {
-                if !appendEntry(id: id, date: date, source: catalogSource) { return (ids, days, sources) }
-            }
-            for row in remoteByDate[date] ?? [] {
-                if !appendEntry(id: row.id, date: date, source: row.source) { return (ids, days, sources) }
-            }
-        }
-        for row in undated {
-            if !appendEntry(id: row.id, date: "", source: row.source) { break }
+        ids.reserveCapacity(rows.count)
+        for row in rows {
+            ids.append(row.id)
+            if !row.date.isEmpty { days[row.id] = dayName(row.date) }
+            if let src = row.source { sources[row.id] = src }
         }
         return (ids, days, sources)
     }
