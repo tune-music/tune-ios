@@ -491,6 +491,7 @@ struct CatalogLibrary: Codable, Equatable {
     var playlistTrackAdded: [String: [String: Int64]] = [:]
     var pins: [String] = []
     var history: [String: Int64] = [:]
+    var remotePlayTimes: [String: Int64] = [:]
 
     var likedTracksMeta: [String: SyncItemState] = [:]
     var dislikedTracksMeta: [String: SyncItemState] = [:]
@@ -503,7 +504,7 @@ struct CatalogLibrary: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case likedTracks, dislikedTracks, likedAlbums, likedArtists, dislikedArtists, likedPlaylists
-        case playlistTracks, playlistTrackAdded, pins, history
+        case playlistTracks, playlistTrackAdded, pins, history, remotePlayTimes
         case likedTracksMeta, dislikedTracksMeta, likedAlbumsMeta, likedArtistsMeta, dislikedArtistsMeta, likedPlaylistsMeta
         case playlistMeta, pinsMeta
     }
@@ -523,6 +524,8 @@ struct CatalogLibrary: Codable, Equatable {
         pins = try c.decodeIfPresent([String].self, forKey: .pins) ?? []
         history = try c.decodeIfPresent([String: Int64].self, forKey: .history) ?? [:]
         Self.trimHistory(&history)
+        remotePlayTimes = try c.decodeIfPresent([String: Int64].self, forKey: .remotePlayTimes) ?? [:]
+        Self.trimRemotePlayTimes(&remotePlayTimes)
         likedTracksMeta = try c.decodeIfPresent([String: SyncItemState].self, forKey: .likedTracksMeta) ?? [:]
         dislikedTracksMeta = try c.decodeIfPresent([String: SyncItemState].self, forKey: .dislikedTracksMeta) ?? [:]
         likedAlbumsMeta = try c.decodeIfPresent([String: SyncItemState].self, forKey: .likedAlbumsMeta) ?? [:]
@@ -536,7 +539,7 @@ struct CatalogLibrary: Codable, Equatable {
     var hasActiveData: Bool {
         !likedTracks.isEmpty || !dislikedTracks.isEmpty || !likedAlbums.isEmpty
             || !likedArtists.isEmpty || !dislikedArtists.isEmpty || !likedPlaylists.isEmpty
-            || playlistTracks.values.contains { !$0.isEmpty } || !pins.isEmpty || !history.isEmpty
+            || playlistTracks.values.contains { !$0.isEmpty } || !pins.isEmpty || !history.isEmpty || !remotePlayTimes.isEmpty
     }
 
     private static func pushFront(_ list: inout [String], _ id: String) {
@@ -712,11 +715,12 @@ struct CatalogLibrary: Codable, Equatable {
         pinsMeta[key] = SyncItemState(active: pinned, ts: ts)
     }
 
+    var latestHistoryTs: Int64? {
+        history.values.max()
+    }
+
     var historyEntries: [(id: String, ts: Int64)] {
-        history.sorted { lhs, rhs in
-            if lhs.value != rhs.value { return lhs.value > rhs.value }
-            return lhs.key < rhs.key
-        }.prefix(TuneSyncCodec.maxHistoryEntries).map { (id: $0.key, ts: $0.value) }
+        Self.sortedTimestamps(history, limit: TuneSyncCodec.maxHistoryEntries)
     }
 
     mutating func recordHistory(_ id: String, now: Int64? = nil) {
@@ -726,13 +730,51 @@ struct CatalogLibrary: Codable, Equatable {
         Self.trimHistory(&history)
     }
 
-    static func trimHistory(_ map: inout [String: Int64]) {
-        guard map.count > TuneSyncCodec.maxHistoryEntries else { return }
-        let kept = map.sorted { lhs, rhs in
+    var remotePlayTimeEntries: [(id: String, ts: Int64)] {
+        Self.sortedTimestamps(remotePlayTimes, limit: TuneSyncCodec.maxRemotePlayTimes)
+    }
+
+    @discardableResult
+    mutating func recordRemotePlayTime(_ id: String, now: Int64? = nil) -> Bool {
+        guard !id.isEmpty else { return false }
+        let ts = now ?? TuneSyncCodec.nowSeconds()
+        if let prev = remotePlayTimes[id], prev >= ts { return false }
+        remotePlayTimes[id] = ts
+        Self.trimRemotePlayTimes(&remotePlayTimes)
+        return true
+    }
+
+    @discardableResult
+    mutating func seedRemotePlayTimes(_ times: [String: Int64]) -> Bool {
+        var changed = false
+        for (id, ts) in Self.sortedTimestamps(times, limit: TuneSyncCodec.maxRemotePlayTimes) where !id.isEmpty && ts > 0 {
+            if let prev = remotePlayTimes[id], prev >= ts { continue }
+            remotePlayTimes[id] = ts
+            changed = true
+        }
+        if changed { Self.trimRemotePlayTimes(&remotePlayTimes) }
+        return changed
+    }
+
+    private static func sortedTimestamps(_ map: [String: Int64], limit: Int) -> [(id: String, ts: Int64)] {
+        map.sorted { lhs, rhs in
             if lhs.value != rhs.value { return lhs.value > rhs.value }
             return lhs.key < rhs.key
-        }.prefix(TuneSyncCodec.maxHistoryEntries)
-        map = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }.prefix(limit).map { (id: $0.key, ts: $0.value) }
+    }
+
+    private static func trimTimestampMap(_ map: inout [String: Int64], limit: Int) {
+        guard map.count > limit else { return }
+        let kept = sortedTimestamps(map, limit: limit)
+        map = Dictionary(uniqueKeysWithValues: kept.map { ($0.id, $0.ts) })
+    }
+
+    static func trimHistory(_ map: inout [String: Int64]) {
+        trimTimestampMap(&map, limit: TuneSyncCodec.maxHistoryEntries)
+    }
+
+    static func trimRemotePlayTimes(_ map: inout [String: Int64]) {
+        trimTimestampMap(&map, limit: TuneSyncCodec.maxRemotePlayTimes)
     }
 
     /// Заполняет недостающие LWW-метки для устаревших записей без меток времени.
@@ -889,6 +931,16 @@ struct CatalogLibrary: Codable, Equatable {
         }
         Self.trimHistory(&merged.history)
 
+        merged.remotePlayTimes = lhs.remotePlayTimes
+        for (id, rts) in rhs.remotePlayTimes {
+            if let lts = merged.remotePlayTimes[id] {
+                if rts > lts { merged.remotePlayTimes[id] = rts }
+            } else {
+                merged.remotePlayTimes[id] = rts
+            }
+        }
+        Self.trimRemotePlayTimes(&merged.remotePlayTimes)
+
         merged.rebuildActiveArrays()
         let changedLocal = merged != local
         let differsFromRemote = merged != rhs
@@ -900,6 +952,7 @@ struct CatalogLibrary: Codable, Equatable {
 enum TuneSyncCodec {
     static let maxDescriptionLength = 490
     static let maxHistoryEntries = 100
+    static let maxRemotePlayTimes = 25
     static let tsEpoch: Int64 = 1_700_000_000
     static let tombstoneTTL: Int64 = 2_592_000
     static let shardZeroHeader = "Служебный плейлист Tune — синхронизация лайков и медиатеки Каталога Tune между устройствами. Не удаляйте его (в Tune он скрыт)."
@@ -1061,14 +1114,18 @@ enum TuneSyncCodec {
             sections.append("N:\(pinEntries.joined(separator: ","))")
         }
 
-        let historyItems = lib.historyEntries.compactMap { entry -> String? in
-            let encId = encodeId(entry.id, base: TuneCatalogID.syntheticTrackBase)
-            guard !encId.isEmpty else { return nil }
-            return "\(encId)@\(encodeTs(entry.ts))"
+        func encodeTimestampSection(_ code: String, _ entries: [(id: String, ts: Int64)]) {
+            let items = entries.compactMap { entry -> String? in
+                let encId = encodeId(entry.id, base: TuneCatalogID.syntheticTrackBase)
+                guard !encId.isEmpty else { return nil }
+                return "\(encId)@\(encodeTs(entry.ts))"
+            }
+            if !items.isEmpty {
+                sections.append("\(code):\(items.joined(separator: ","))")
+            }
         }
-        if !historyItems.isEmpty {
-            sections.append("H:\(historyItems.joined(separator: ","))")
-        }
+        encodeTimestampSection("H", lib.historyEntries)
+        encodeTimestampSection("T", lib.remotePlayTimeEntries)
 
         return sections.joined(separator: ";")
     }
@@ -1096,6 +1153,24 @@ enum TuneSyncCodec {
                 if let parsed = parseSetEntry(String(part), base: base) {
                     meta[parsed.id] = parsed.state
                 }
+            }
+        }
+
+        func fillTimestamps(_ body: Substring, into map: inout [String: Int64], limit: Int) {
+            for entry in body.split(separator: ",", omittingEmptySubsequences: false) where !entry.isEmpty {
+                guard let at = entry.lastIndex(of: "@") else { continue }
+                let encId = String(entry[..<at])
+                let tsTok = String(entry[entry.index(after: at)...])
+                guard !encId.isEmpty,
+                      let rawId = decodeId(encId, base: TuneCatalogID.syntheticTrackBase),
+                      let ts = decodeTs(tsTok) else { continue }
+                if let prev = map[rawId], prev >= ts { continue }
+                map[rawId] = ts
+            }
+            if limit == TuneSyncCodec.maxHistoryEntries {
+                CatalogLibrary.trimHistory(&map)
+            } else {
+                CatalogLibrary.trimRemotePlayTimes(&map)
             }
         }
 
@@ -1145,17 +1220,9 @@ enum TuneSyncCodec {
                     lib.pinsMeta["\(pinKind):\(rawId)"] = SyncItemState(active: sign == "+", ts: ts)
                 }
             case "H":
-                for entry in body.split(separator: ",", omittingEmptySubsequences: false) where !entry.isEmpty {
-                    guard let at = entry.lastIndex(of: "@") else { continue }
-                    let encId = String(entry[..<at])
-                    let tsTok = String(entry[entry.index(after: at)...])
-                    guard !encId.isEmpty,
-                          let rawId = decodeId(encId, base: TuneCatalogID.syntheticTrackBase),
-                          let ts = decodeTs(tsTok) else { continue }
-                    if let prev = lib.history[rawId], prev >= ts { continue }
-                    lib.history[rawId] = ts
-                }
-                CatalogLibrary.trimHistory(&lib.history)
+                fillTimestamps(Substring(body), into: &lib.history, limit: TuneSyncCodec.maxHistoryEntries)
+            case "T":
+                fillTimestamps(Substring(body), into: &lib.remotePlayTimes, limit: TuneSyncCodec.maxRemotePlayTimes)
             default:
                 continue
             }
@@ -1294,6 +1361,7 @@ final class CatalogLibraryStore {
     private let lock = NSLock()
     private var uid: String?
     private var library = CatalogLibrary()
+    private var lastRemoteTimePushAt: Int64 = 0
     var onMutation: ((String) -> Void)?
 
     private init() {}
@@ -1442,6 +1510,47 @@ final class CatalogLibraryStore {
 
     func recordHistory(_ id: String) {
         mutate { $0.recordHistory(id) }
+    }
+
+    var remotePlayTimes: [String: Int64] {
+        read(\.remotePlayTimes)
+    }
+
+    func recordRemotePlayTime(_ id: String, now: Int64? = nil) {
+        let nowSec = now ?? TuneSyncCodec.nowSeconds()
+        var activeUID: String?
+        var snapshot: CatalogLibrary?
+        var shouldPush = false
+        lock.lock()
+        let latestCat = library.latestHistoryTs
+        let hadAbove = latestCat != nil && library.remotePlayTimes.values.contains { $0 > latestCat! }
+        if library.recordRemotePlayTime(id, now: nowSec) {
+            activeUID = uid
+            snapshot = library
+            let isCrossing = latestCat != nil && nowSec > latestCat! && !hadAbove
+            if isCrossing || (nowSec - lastRemoteTimePushAt) >= 60 {
+                lastRemoteTimePushAt = nowSec
+                shouldPush = true
+            }
+        }
+        lock.unlock()
+        if let activeUID, !activeUID.isEmpty, let snapshot {
+            Storage.save(snapshot, Self.fileName(for: activeUID))
+            if shouldPush { onMutation?(activeUID) }
+        }
+    }
+
+    func seedRemotePlayTimes(_ times: [String: Int64]) {
+        guard !times.isEmpty else { return }
+        lock.lock()
+        let changed = library.seedRemotePlayTimes(times)
+        let activeUID = changed ? uid : nil
+        let snapshot = changed ? library : nil
+        lock.unlock()
+        if let activeUID, !activeUID.isEmpty, let snapshot {
+            Storage.save(snapshot, Self.fileName(for: activeUID))
+            onMutation?(activeUID)
+        }
     }
 
     func playlistTracks(owner: String, kind: String) -> [String] {
@@ -1892,11 +2001,31 @@ enum CatalogHistoryMerge {
             var minTs: Int64?
         }
 
+        var effectiveRemoteTimes = remoteTimes
+        var remoteRawDays: [String: [Date?]] = [:]
+        for row in remote {
+            let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
+            remoteRawDays[row.id, default: []].append(rd)
+        }
+        var matchedInRemote = Set<String>()
+        for c in catalog {
+            guard let days = remoteRawDays[c.id] else { continue }
+            let catDay = df.date(from: formatDate(c.ts))
+            let matchesDay = days.contains { rd in
+                guard let rd, let catDay else { return true }
+                return abs(cal.dateComponents([.day], from: rd, to: catDay).day ?? 2) <= 1
+            }
+            if matchesDay {
+                matchedInRemote.insert(c.id)
+                effectiveRemoteTimes[c.id] = max(effectiveRemoteTimes[c.id] ?? Int64.min, c.ts)
+            }
+        }
+
         var usedTimes = Set<String>()
         var items: [RemoteRow] = remote.map { row in
             let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
             let localTs: Int64?
-            if usedTimes.insert(row.id).inserted, let ts = remoteTimes[row.id] {
+            if usedTimes.insert(row.id).inserted, let ts = effectiveRemoteTimes[row.id] {
                 let localStr = formatDate(ts)
                 if let rd, let ld = df.date(from: localStr) {
                     let diff = abs(cal.dateComponents([.day], from: rd, to: ld).day ?? 2)
@@ -1929,7 +2058,8 @@ enum CatalogHistoryMerge {
             }
         }
 
-        let sortedAll = catalog.sorted { $0.ts != $1.ts ? $0.ts > $1.ts : $0.id < $1.id }
+        let sortedAll = catalog.filter { !matchedInRemote.contains($0.id) }
+            .sorted { $0.ts != $1.ts ? $0.ts > $1.ts : $0.id < $1.id }
         let effectiveCat = (limit <= 20 && !items.isEmpty) ? Array(sortedAll.prefix(max(1, limit / 2))) : sortedAll
         let catEntries = effectiveCat.map { (id: $0.id, ts: $0.ts, date: formatDate($0.ts)) }
 
@@ -1949,7 +2079,7 @@ enum CatalogHistoryMerge {
             if let rt = r.minTs {
                 takeRemote = rt > c.ts
             } else {
-                takeRemote = !r.date.isEmpty && r.date > c.date
+                takeRemote = !r.date.isEmpty && r.date >= c.date
             }
             if takeRemote {
                 append(r.id, r.date, r.source)

@@ -569,6 +569,30 @@ struct CatalogTests {
 
         let codableRoundtrip = try JSONDecoder().decode(CatalogLibrary.self, from: JSONEncoder().encode(capped))
         assertCheck(codableRoundtrip == capped, "CatalogLibrary Codable roundtrip must preserve history")
+
+        // Раздел T: время прослушивания треков Яндекса для кросс-девайсной истории.
+        var rtLib = CatalogLibrary()
+        assertCheck(rtLib.recordRemotePlayTime("100", now: ts - 10) && rtLib.recordRemotePlayTime("200", now: ts), "Remote play time recording failed")
+        assertCheck(rtLib.hasActiveData, "Remote play times alone must report hasActiveData")
+        let rtWire = TuneSyncCodec.encode(rtLib, uid: "42", now: ts)
+        assertCheck(rtWire == "T:~200@1l17w8,~100@1l17vy", "Remote play times wire mismatch: \(rtWire)")
+        let rtDecoded = TuneSyncCodec.decode(rtWire, uid: "42")
+        assertCheck(rtDecoded?.remotePlayTimes == ["200": ts, "100": ts - 10], "Decoded remotePlayTimes mismatch")
+
+        var rtOther = CatalogLibrary()
+        rtOther.recordRemotePlayTime("200", now: ts - 50)
+        rtOther.recordRemotePlayTime("300", now: ts + 5)
+        let rtMerged = CatalogLibrary.merge(local: rtOther, remote: rtLib, now: ts)
+        assertCheck(rtMerged.changedLocal && rtMerged.merged.remotePlayTimes["200"] == ts && rtMerged.merged.remotePlayTimes["300"] == ts + 5, "Merged remotePlayTimes mismatch")
+
+        var rtCapped = CatalogLibrary()
+        for i in 1...40 {
+            rtCapped.recordRemotePlayTime("\(10_000 + i)", now: ts + Int64(i))
+        }
+        assertCheck(rtCapped.remotePlayTimes.count == TuneSyncCodec.maxRemotePlayTimes, "remotePlayTimes must cap at 25")
+        assertCheck(rtCapped.remotePlayTimes["10040"] != nil && rtCapped.remotePlayTimes["10016"] != nil && rtCapped.remotePlayTimes["10015"] == nil, "remotePlayTimes cap must keep newest 25")
+        let rtCodable = try JSONDecoder().decode(CatalogLibrary.self, from: JSONEncoder().encode(rtCapped))
+        assertCheck(rtCodable.remotePlayTimes == rtCapped.remotePlayTimes, "CatalogLibrary Codable roundtrip must preserve remotePlayTimes")
     }
 
     private static func testTimedMergeChronologicalOrder() {
@@ -670,5 +694,26 @@ struct CatalogTests {
             timeZone: tz
         )
         assertCheck(home.count == 8 && home.first?.id == "1001" && home.contains { !$0.id.hasPrefix("900000") }, "Home merge balance mismatch")
+
+        // Подменённый трек 555 из H: должен подтянуть 100 на "2026-11-29" без дубликата и с реальным источником.
+        let replacedMerged = CatalogHistoryMerge.merge(
+            remote: [("100", "2026-11-28", "Поиск"), ("555", "2026-11-28", "Поиск")],
+            catalog: [("555", baseTs + 120), ("9000000046", baseTs)],
+            limit: 10,
+            catalogSource: "Каталог Tune",
+            timeZone: tz
+        )
+        assertCheck(replacedMerged.map(\.id) == ["100", "555", "9000000046"], "Replaced track dedup/carry mismatch: \(replacedMerged.map(\.id))")
+        assertCheck(replacedMerged[0].date == "2026-11-29" && replacedMerged[1].date == "2026-11-29" && replacedMerged[1].source == "Поиск", "Replaced track must shift remote block to today without Catalog duplicate")
+
+        // Для одного и того же дня без точных меток Яндекс идёт перед каталогом (>=).
+        let tied = CatalogHistoryMerge.merge(
+            remote: [("100", "2026-11-28", "Поиск")],
+            catalog: [("9000000046", baseTs - 7200)],
+            limit: 10,
+            catalogSource: "Каталог Tune",
+            timeZone: tz
+        )
+        assertCheck(tied.map(\.id) == ["100", "9000000046"], "Same-day untimed remote track must precede catalog track")
     }
 }

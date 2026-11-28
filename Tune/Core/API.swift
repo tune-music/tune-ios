@@ -1455,7 +1455,6 @@ final class API {
             if list.count > 4 { days[list[4].id] = "Вчера" }
             return (list, days, list.first.map { [$0.id: "Моя волна"] } ?? [:])
         }
-        let catalogEntries = CatalogLibraryStore.shared.historyEntries
         var remoteRows: [(id: String, date: String, source: String?)] = []
         let value = result(try await get("music-history", [("fullModelsCount", includeSources ? "\(limit)" : "0")]))
         for tab in value["historyTabs"].array {
@@ -1483,13 +1482,34 @@ final class API {
             return map
         }
         var remoteTimes = statsTimes
+        var nonSynthLocal: [String: Int64] = [:]
+        for (id, ts) in statsTimes where !TuneCatalogID.isSyntheticTrack(id) {
+            nonSynthLocal[id] = max(nonSynthLocal[id] ?? 0, ts)
+        }
         for (id, ts) in localTimes {
             if let prev = remoteTimes[id] {
                 if ts > prev { remoteTimes[id] = ts }
             } else {
                 remoteTimes[id] = ts
             }
+            if !TuneCatalogID.isSyntheticTrack(id) {
+                nonSynthLocal[id] = max(nonSynthLocal[id] ?? 0, ts)
+            }
         }
+        if !nonSynthLocal.isEmpty {
+            CatalogLibraryStore.shared.seedRemotePlayTimes(nonSynthLocal)
+        }
+        if includeSources, let uid = await MainActor.run(body: { Session.shared.profile?.uid }) {
+            await TuneSyncService.shared.pullIfStale(uid: uid, minInterval: 15)
+        }
+        for (id, ts) in CatalogLibraryStore.shared.remotePlayTimes {
+            if let prev = remoteTimes[id] {
+                if ts > prev { remoteTimes[id] = ts }
+            } else {
+                remoteTimes[id] = ts
+            }
+        }
+        let catalogEntries = CatalogLibraryStore.shared.historyEntries
         let merged = Self.mergeCatalogHistory(
             remote: remoteRows,
             catalog: catalogEntries,

@@ -10,6 +10,7 @@ actor TuneSyncService {
     private var pushTask: Task<Void, Never>?
     private var pendingPushUID: String?
     private var skipDebounce = false
+    private var lastPullAt: Date?
 
     private init() {}
 
@@ -19,8 +20,17 @@ actor TuneSyncService {
         }
     }
 
+    func pullIfStale(uid: String, minInterval: TimeInterval = 15) async {
+        guard !Demo.on, !uid.isEmpty else { return }
+        if let lastPullAt, Date().timeIntervalSince(lastPullAt) < minInterval { return }
+        if let raw = try? await API.shared.rawUserPlaylists(uid: uid) {
+            await handleFetchedPlaylists(raw, uid: uid)
+        }
+    }
+
     func handleFetchedPlaylists(_ raw: [Playlist], uid: String) async {
         guard !Demo.on, !uid.isEmpty else { return }
+        lastPullAt = Date()
         _ = CatalogLibraryStore.shared.ensureMigrated(uid: uid)
 
         let shards = raw.filter {

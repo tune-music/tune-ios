@@ -351,6 +351,17 @@ final class Session: ObservableObject {
                 for track in localLikedTracks.reversed() { apply(track.id, true) }
                 for (id, liked) in restoredChanges where !liked { apply(id, false) }
             }
+            var seedTimes: [String: Int64] = [:]
+            for play in Stats.shared.plays.suffix(500) where !TuneCatalogID.isSyntheticTrack(play.id) {
+                let ts = Int64(play.date.timeIntervalSince1970)
+                if ts > 0 { seedTimes[play.id] = max(seedTimes[play.id] ?? 0, ts) }
+            }
+            for (id, ts) in PlayTimeStore.shared.snapshot() where !TuneCatalogID.isSyntheticTrack(id) && ts > 0 {
+                seedTimes[id] = max(seedTimes[id] ?? 0, ts)
+            }
+            if !seedTimes.isEmpty {
+                CatalogLibraryStore.shared.seedRemotePlayTimes(seedTimes)
+            }
             let revision = likesRevision
             async let likedTask = API.shared.likedIds(uid: uid)
             async let listsTask = API.shared.playlists(uid: uid)
