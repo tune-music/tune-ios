@@ -681,6 +681,7 @@ final class Player: NSObject, ObservableObject {
         if isPlaying {
             activate()
             av.play()
+            PlayTimeStore.shared.record(track.id)
             recordCatalogHistory(track)
         }
         audioEffects.setCurrentTrack(track.id, needsProfile: AudioProfileStore.shared.get(track.id) == nil)

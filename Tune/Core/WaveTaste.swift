@@ -2,6 +2,37 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
+final class PlayTimeStore {
+    static let shared = PlayTimeStore()
+
+    private static let file = "play-times.json"
+    private let lock = NSLock()
+    private var times: [String: Int64] = Storage.load(PlayTimeStore.file, as: [String: Int64].self) ?? [:]
+
+    func record(_ id: String, nowSec: Int64 = Int64(Date().timeIntervalSince1970)) {
+        guard !id.isEmpty else { return }
+        lock.lock()
+        if let prev = times[id], prev >= nowSec {
+            lock.unlock()
+            return
+        }
+        times[id] = nowSec
+        if times.count > 500 {
+            let kept = times.sorted { $0.value > $1.value }.prefix(500)
+            times = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        let snapshot = times
+        lock.unlock()
+        Task.detached(priority: .utility) { Storage.save(snapshot, PlayTimeStore.file) }
+    }
+
+    func snapshot() -> [String: Int64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return times
+    }
+}
+
 enum WaveDiversity {
     case any, favorite, discover, popular
 }

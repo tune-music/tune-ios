@@ -1845,3 +1845,132 @@ final class StreamingAudioAnalyzer {
     }
 }
 
+enum CatalogHistoryMerge {
+    static func merge(
+        remote: [(id: String, date: String, source: String?)],
+        catalog: [(id: String, ts: Int64)],
+        remoteTimes: [String: Int64] = [:],
+        limit: Int,
+        catalogSource: String?,
+        timeZone: TimeZone = .current
+    ) -> [(id: String, date: String, source: String?)] {
+        guard limit > 0 else { return [] }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = timeZone
+        df.dateFormat = "yyyy-MM-dd"
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+
+        func formatDate(_ ts: Int64) -> String {
+            df.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+        }
+
+        if catalog.isEmpty {
+            var out: [(id: String, date: String, source: String?)] = []
+            var seen = Set<String>()
+            for row in remote where seen.insert(row.id).inserted {
+                var date = row.date
+                if let ts = remoteTimes[row.id] {
+                    let ld = df.date(from: formatDate(ts))
+                    let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
+                    if ld != nil && (rd == nil || abs(cal.dateComponents([.day], from: rd!, to: ld!).day ?? 2) <= 1) {
+                        date = formatDate(ts)
+                    }
+                }
+                out.append((row.id, date, row.source))
+                if out.count >= limit { break }
+            }
+            return out
+        }
+
+        struct RemoteRow {
+            let id: String
+            let rawDate: String
+            var date: String
+            let source: String?
+            var minTs: Int64?
+        }
+
+        var usedTimes = Set<String>()
+        var items: [RemoteRow] = remote.map { row in
+            let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
+            let localTs: Int64?
+            if usedTimes.insert(row.id).inserted, let ts = remoteTimes[row.id] {
+                let localStr = formatDate(ts)
+                if let rd, let ld = df.date(from: localStr) {
+                    let diff = abs(cal.dateComponents([.day], from: rd, to: ld).day ?? 2)
+                    localTs = diff <= 1 ? ts : nil
+                } else {
+                    localTs = ts
+                }
+            } else {
+                localTs = nil
+            }
+            let effDate = localTs.map(formatDate) ?? row.date
+            return RemoteRow(id: row.id, rawDate: row.date, date: effDate, source: row.source, minTs: localTs)
+        }
+
+        var carryDay: String?
+        var carryTs: Int64?
+        for i in stride(from: items.count - 1, through: 0, by: -1) {
+            if let ct = carryTs, !items[i].rawDate.isEmpty, items[i].rawDate == carryDay {
+                let best = max(items[i].minTs ?? ct, ct)
+                items[i].minTs = best
+                let d = formatDate(best)
+                if items[i].date.isEmpty || d > items[i].date { items[i].date = d }
+            }
+            if let mt = items[i].minTs {
+                carryDay = items[i].rawDate
+                carryTs = mt
+            } else if carryDay != items[i].rawDate {
+                carryDay = nil
+                carryTs = nil
+            }
+        }
+
+        let sortedAll = catalog.sorted { $0.ts != $1.ts ? $0.ts > $1.ts : $0.id < $1.id }
+        let effectiveCat = (limit <= 20 && !items.isEmpty) ? Array(sortedAll.prefix(max(1, limit / 2))) : sortedAll
+        let catEntries = effectiveCat.map { (id: $0.id, ts: $0.ts, date: formatDate($0.ts)) }
+
+        var out: [(id: String, date: String, source: String?)] = []
+        var seen = Set<String>()
+        func append(_ id: String, _ date: String, _ source: String?) {
+            guard out.count < limit, seen.insert(id).inserted else { return }
+            out.append((id, date, source))
+        }
+
+        var ci = 0
+        var ri = 0
+        while out.count < limit && ci < catEntries.count && ri < items.count {
+            let c = catEntries[ci]
+            let r = items[ri]
+            let takeRemote: Bool
+            if let rt = r.minTs {
+                takeRemote = rt > c.ts
+            } else {
+                takeRemote = !r.date.isEmpty && r.date > c.date
+            }
+            if takeRemote {
+                append(r.id, r.date, r.source)
+                ri += 1
+            } else {
+                append(c.id, c.date, catalogSource)
+                ci += 1
+            }
+        }
+        while out.count < limit && ci < catEntries.count {
+            let c = catEntries[ci]
+            append(c.id, c.date, catalogSource)
+            ci += 1
+        }
+        while out.count < limit && ri < items.count {
+            let r = items[ri]
+            append(r.id, r.date, r.source)
+            ri += 1
+        }
+        return out
+    }
+}
+
+
