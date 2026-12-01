@@ -33,49 +33,6 @@ final class PlayTimeStore {
     }
 }
 
-enum WaveDiversity {
-    case any, favorite, discover, popular
-}
-
-struct WaveContext {
-    var targetMood: AudioMood? = nil
-    var diversity: WaveDiversity = .any
-    var focusArtist: String? = nil
-    var blockedWave = false
-    var centroid: AudioProfile? = nil
-
-    static func fromSeeds(_ seeds: [String], recentProfiles: [AudioProfile]) -> WaveContext {
-        var ctx = WaveContext()
-        for seed in seeds {
-            switch seed {
-            case "settingMoodEnergy:sad", "mood:sad": ctx.targetMood = .sad
-            case "settingMoodEnergy:calm", "activity:fall-asleep", "activity:work-background", "mood:calm", "mood:chill": ctx.targetMood = .calm
-            case "settingMoodEnergy:active", "activity:workout", "activity:wake-up", "mood:energetic", "mood:workout": ctx.targetMood = .active
-            case "settingMoodEnergy:fun", "activity:road-trip", "mood:happy", "mood:party": ctx.targetMood = .fun
-            case "settingDiversity:favorite": ctx.diversity = .favorite
-            case "settingDiversity:discover": ctx.diversity = .discover
-            case "settingDiversity:popular": ctx.diversity = .popular
-            case "settingLanguage:without-words": ctx.blockedWave = true
-            default:
-                if seed.hasPrefix("artist:") {
-                    let artist = String(seed.dropFirst("artist:".count))
-                    if !artist.isEmpty { ctx.focusArtist = artist }
-                } else if seed.contains("children") || seed.contains("podcast") || seed.contains("audiobook") {
-                    ctx.blockedWave = true
-                } else if seed.hasPrefix("mix-by-mood:") {
-                    let part = String(seed.dropFirst("mix-by-mood:".count))
-                    if part.contains("sad") { ctx.targetMood = .sad }
-                    else if part.contains("calm") || part.contains("chill") { ctx.targetMood = .calm }
-                    else if part.contains("fun") || part.contains("happy") { ctx.targetMood = .fun }
-                    else if part.contains("active") || part.contains("energetic") { ctx.targetMood = .active }
-                }
-            }
-        }
-        ctx.centroid = AudioProfile.average(recentProfiles)
-        return ctx
-    }
-}
-
 final class AudioProfileStore {
     static let shared = AudioProfileStore()
 
@@ -253,6 +210,21 @@ final class WaveTaste {
     private let lock = NSLock()
     private var store = Storage.load(WaveTaste.file, as: Store.self) ?? Store()
     private var similarBusy = false
+    private var sessionRepelledArtists: Set<String> = []
+    private var sessionRepelledGenres: Set<String> = []
+
+    func resetWaveSession() {
+        lock.lock()
+        sessionRepelledArtists.removeAll()
+        sessionRepelledGenres.removeAll()
+        lock.unlock()
+    }
+
+    func sessionRepelled() -> (artists: Set<String>, genres: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (sessionRepelledArtists, sessionRepelledGenres)
+    }
 
     private static var now: Double { Date().timeIntervalSince1970 }
 
@@ -309,9 +281,23 @@ final class WaveTaste {
         let tChange = Self.trackDelta(kind, played: played, length: track.duration)
         guard aChange != 0 || tChange != 0 else { return }
         let artists = track.artistList.map(\.id).filter { !$0.isEmpty && !TuneCatalogID.isSyntheticArtist($0) }
+        let allArtistIds = track.artistList.map(\.id).filter { !$0.isEmpty }
         let names = track.artistList.map { Self.normName($0.name) }.filter { !$0.isEmpty }
+        let trackGenres = (track.genres ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let isFastSkip = kind == "skip" && (played.map { $0 < 30 } ?? false)
         lock.lock()
         defer { lock.unlock() }
+        if kind == "dislike" || isFastSkip {
+            sessionRepelledArtists.formUnion(allArtistIds)
+            sessionRepelledArtists.formUnion(names)
+            sessionRepelledGenres.formUnion(trackGenres)
+        } else if kind == "like" || kind == "undislike" {
+            sessionRepelledArtists.subtract(allArtistIds)
+            sessionRepelledArtists.subtract(names)
+            sessionRepelledGenres.subtract(trackGenres)
+        }
         let at = Self.now
         if aChange != 0 {
             for artist in artists {
@@ -386,6 +372,16 @@ final class WaveTaste {
         save()
     }
 
+    private static func genresMatchTarget(_ candGenres: [String], target: Set<String>) -> Bool {
+        guard !candGenres.isEmpty else { return false }
+        return candGenres.contains { raw in
+            let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if target.contains(code) { return true }
+            let fam = waveGenreFamily(code)
+            return fam != "other" && target.contains { waveGenreFamily($0) == fam }
+        }
+    }
+
     func scoreWaveCandidate(
         track: Track,
         likedTrack: Bool,
@@ -403,14 +399,32 @@ final class WaveTaste {
 
         let artistIDs = track.artistList.map(\.id).filter { !$0.isEmpty }
         let normNames = track.artistList.map { Self.normName($0.name) }.filter { !$0.isEmpty }
+        let candGenres = track.genres ?? []
+        let candSimilar = track.similarArtists ?? []
 
         lock.lock()
         defer { lock.unlock() }
 
         if let focus = context.focusArtist {
             let direct = artistIDs.contains(focus)
-            let sim = store.similar[focus]?.ids.contains(where: artistIDs.contains) == true
+            let sim = store.similar[focus]?.ids.contains(where: artistIDs.contains) == true || candSimilar.contains(focus)
             if !direct && !sim { return nil }
+        }
+        if !context.targetGenres.isEmpty && !Self.genresMatchTarget(candGenres, target: context.targetGenres) {
+            return nil
+        }
+        if let targetLang = context.targetLanguage {
+            let candLang = WaveLanguage(wire: track.language)
+            switch targetLang {
+            case .instrumental:
+                let acousticInst = profile?.vocal.map { $0 < 0.22 } ?? false
+                if candLang != .instrumental && !acousticInst { return nil }
+            case .russian, .foreign:
+                if candLang != targetLang { return nil }
+            }
+        }
+        if let range = context.targetEpoch {
+            guard let y = track.year, range.contains(y) else { return nil }
         }
 
         let at = Self.now
@@ -422,6 +436,10 @@ final class WaveTaste {
 
         let nameTastes = normNames.map { decayed(store.artistNames[$0], at: at) }
         if nameTastes.contains(where: { $0 <= Self.block }) { return nil }
+
+        if artistIDs.contains(where: context.repelledArtists.contains) || normNames.contains(where: context.repelledArtists.contains) {
+            return nil
+        }
 
         var moodBonus = 0.0
         if let target = context.targetMood {
@@ -438,6 +456,19 @@ final class WaveTaste {
             if aff < 0.45 { return nil }
             moodBonus += Double(aff - 0.45) * 4.0
         }
+        if let ye = context.yandexEnergy {
+            if let p = profile {
+                if (ye < 0.40 && p.energy > 0.72) || (ye > 0.76 && p.energy < 0.25) { return nil }
+                let eClose = min(1, max(0, 1 - abs(p.energy - ye) / 0.45))
+                moodBonus += Double(eClose) * 0.8
+                if let ybpm = context.yandexBpm {
+                    let diff = min(abs(p.tempo - ybpm), min(abs(p.tempo - ybpm * 0.5), abs(p.tempo * 0.5 - ybpm)))
+                    moodBonus += Double(min(1, max(0, 1 - diff / 35))) * 0.4
+                }
+            } else if ye < 0.38 {
+                return nil
+            }
+        }
         if let centroid = context.centroid {
             if let p = profile {
                 let dist = p.distance(to: centroid)
@@ -445,8 +476,54 @@ final class WaveTaste {
                     return nil
                 }
                 moodBonus += Double(min(1, max(0, 1 - dist / 0.46))) * 1.5
+                if let sim = p.timbreSimilarity(to: centroid) {
+                    moodBonus += Double(min(1, max(0, sim))) * 0.8
+                }
             } else if centroid.energy < 0.42 && centroid.bass < 0.42 {
                 return nil
+            }
+        }
+
+        let sameRecentArtist = artistIDs.contains(where: recentArtists.contains) || normNames.contains(where: recentArtistNames.contains)
+        func similarTo(_ seed: String) -> Bool {
+            guard let list = store.similar[seed] else { return false }
+            return artistIDs.contains(where: list.ids.contains)
+        }
+        let simRecentCount = recentArtists.filter(similarTo).count + candSimilar.filter { recentArtists.contains($0) }.count
+        let simLikedCount = liked.filter(similarTo).count + candSimilar.filter { liked.contains($0) }.count
+
+        var genreBonus = 0.0
+        if !context.recentGenres.isEmpty && !candGenres.isEmpty {
+            let totalW = max(1e-3, context.recentGenres.values.reduce(0, +))
+            var exactW: Float = 0
+            var famW: Float = 0
+            for raw in candGenres {
+                let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                exactW += context.recentGenres[code] ?? 0
+                let fam = waveGenreFamily(code)
+                if fam != "other" {
+                    for (rg, rw) in context.recentGenres where waveGenreFamily(rg) == fam {
+                        famW += rw
+                    }
+                }
+            }
+            if exactW == 0 && famW == 0 && context.recentGenreTracks >= 3 && !sameRecentArtist && simRecentCount == 0 && !likedTrack {
+                return nil
+            }
+            genreBonus += Double(min(1, max(0, exactW / totalW))) * 1.8 + Double(min(1, max(0, famW / totalW))) * 0.9
+        }
+        if !context.repelledGenres.isEmpty && !candGenres.isEmpty {
+            let repelledFams = Set(context.repelledGenres.map(waveGenreFamily).filter { $0 != "other" })
+            let normGenres = candGenres
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            let isRepelled: (String) -> Bool = { code in
+                context.repelledGenres.contains(code) || repelledFams.contains(waveGenreFamily(code))
+            }
+            if !normGenres.isEmpty && normGenres.allSatisfy(isRepelled) && !likedTrack {
+                return nil
+            } else if normGenres.contains(where: isRepelled) {
+                genreBonus -= 1.2
             }
         }
 
@@ -458,7 +535,7 @@ final class WaveTaste {
         }
         score += min(max(trTaste, -3), 3)
 
-        if artistIDs.contains(where: recentArtists.contains) || normNames.contains(where: recentArtistNames.contains) {
+        if sameRecentArtist {
             score += 2.0
         }
         let bestArtistTaste = max(idTastes.max() ?? -.infinity, nameTastes.max() ?? -.infinity)
@@ -466,12 +543,8 @@ final class WaveTaste {
             score += min(max(bestArtistTaste, -2), 3)
         }
 
-        func similarTo(_ seed: String) -> Bool {
-            guard let list = store.similar[seed] else { return false }
-            return artistIDs.contains(where: list.ids.contains)
-        }
-        let simScore = Double(liked.filter(similarTo).count) * 2 + Double(recentArtists.filter(similarTo).count)
-        return score + min(simScore, 2) + moodBonus
+        let simScore = Double(simLikedCount) * 2.0 + Double(simRecentCount)
+        return score + min(simScore, 2.5) + moodBonus + genreBonus
     }
 
     static func pickWeighted(_ scores: [Double], random: Double) -> Int? {

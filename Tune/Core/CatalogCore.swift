@@ -407,11 +407,12 @@ final class CatalogState {
 
     func catalogWaveTrackIDs(catalogEnabled: Bool) -> [String] {
         guard let list = catalogOnly(catalogEnabled: catalogEnabled) else { return [] }
-        return list.tracks.keys.filter { list.files[$0] != nil }.sorted()
+        return list.tracks.keys.filter { TuneCatalogID.isSyntheticTrack($0) && list.files[$0] != nil }.sorted()
     }
 
     func catalogAudioProfile(_ id: String, catalogEnabled: Bool) -> AudioProfile? {
-        guard let list = catalogOnly(catalogEnabled: catalogEnabled),
+        guard TuneCatalogID.isSyntheticTrack(id),
+              let list = catalogOnly(catalogEnabled: catalogEnabled),
               let raw = list.tracks[id]?["audioProfile"] as? [String: Any] else { return nil }
         return AudioProfile(json: raw)
     }
@@ -1719,14 +1720,27 @@ struct AudioProfile: Codable, Equatable {
     var tempo: Float
     var pulse: Float
     var mood: AudioMood
+    var vocal: Float? = nil
+    var timbre: [Float]? = nil
 
-    init(energy: Float, bass: Float, brightness: Float, tempo: Float, pulse: Float, mood: AudioMood) {
+    init(
+        energy: Float,
+        bass: Float,
+        brightness: Float,
+        tempo: Float,
+        pulse: Float,
+        mood: AudioMood,
+        vocal: Float? = nil,
+        timbre: [Float]? = nil
+    ) {
         self.energy = energy
         self.bass = bass
         self.brightness = brightness
         self.tempo = tempo
         self.pulse = pulse
         self.mood = mood
+        self.vocal = vocal
+        self.timbre = timbre
     }
 
     init?(json dict: [String: Any]?) {
@@ -1735,59 +1749,118 @@ struct AudioProfile: Codable, Equatable {
         let br = (dict["brightness"] as? NSNumber)?.floatValue ?? 0.4
         let t = (dict["tempo"] as? NSNumber)?.floatValue ?? 110
         let p = (dict["pulse"] as? NSNumber)?.floatValue ?? 0.35
+        let parsedVocal: Float? = (dict["vocal"] as? NSNumber)?.floatValue.flatMap {
+            $0.isFinite ? min(1, max(0, $0)) : nil
+        }
+        var parsedTimbre: [Float]? = nil
+        if let rawTimbre = dict["timbre"] as? [Any], rawTimbre.count == 12 {
+            let vals = rawTimbre.compactMap { ($0 as? NSNumber)?.floatValue }.filter(\.isFinite)
+            if vals.count == 12 { parsedTimbre = vals }
+        }
         let base = AudioProfile(
             energy: min(1, max(0, e)),
-            bass: min(1, max(0, b)),
-            brightness: min(1, max(0, br)),
-            tempo: min(220, max(50, t)),
-            pulse: min(1, max(0, p)),
-            mood: .calm
+            bass: min(1, max(0, b.isFinite ? b : 0.3)),
+            brightness: min(1, max(0, br.isFinite ? br : 0.4)),
+            tempo: min(220, max(40, t.isFinite ? t : 110)),
+            pulse: min(1, max(0, p.isFinite ? p : 0.35)),
+            mood: .calm,
+            vocal: parsedVocal,
+            timbre: parsedTimbre
         )
         let parsedMood = (dict["mood"] as? String).flatMap(AudioMood.init(rawValue:)) ?? base.bestMood()
-        self = AudioProfile(energy: base.energy, bass: base.bass, brightness: base.brightness, tempo: base.tempo, pulse: base.pulse, mood: parsedMood)
+        self = AudioProfile(
+            energy: base.energy,
+            bass: base.bass,
+            brightness: base.brightness,
+            tempo: base.tempo,
+            pulse: base.pulse,
+            mood: parsedMood,
+            vocal: base.vocal,
+            timbre: base.timbre
+        )
     }
 
     func moodAffinity(_ target: AudioMood) -> Float {
+        let tempoNorm = min(1, max(0, (tempo - 95) / 60))
+        let raw: Float
         switch target {
-        case .calm:
-            return min(1, max(0, 1 - 0.55 * energy - 0.35 * bass - 0.25 * pulse + (1 - brightness) * 0.15))
         case .sad:
-            let slowTempo = min(1, max(0, 1 - max(0, tempo - 95) / 60))
-            return min(1, max(0, 1 - 0.50 * energy - 0.40 * bass - 0.25 * brightness + 0.20 * slowTempo))
-        case .fun:
-            let danceTempo = min(1, max(0, 1 - abs(tempo - 118) / 55))
-            return min(1, max(0, 0.35 * energy + 0.30 * brightness + 0.25 * pulse + 0.20 * danceTempo - 0.10 * max(0, bass - 0.7)))
+            raw = (1 - energy) * 0.45 + (1 - bass) * 0.30 + (1 - pulse) * 0.15 + (1 - brightness) * 0.10
+        case .calm:
+            raw = (1 - energy) * 0.50 + (1 - bass) * 0.25 + (1 - pulse) * 0.25
         case .active:
-            let fastTempo = min(1, max(0, (tempo - 90) / 70))
-            return min(1, max(0, 0.45 * energy + 0.25 * bass + 0.25 * pulse + 0.20 * fastTempo))
+            raw = energy * 0.45 + pulse * 0.25 + bass * 0.20 + tempoNorm * 0.10
+        case .fun:
+            raw = energy * 0.35 + brightness * 0.30 + pulse * 0.25 + tempoNorm * 0.10
         }
+        return min(1, max(0, raw))
     }
 
     func bestMood() -> AudioMood {
         AudioMood.allCases.max { moodAffinity($0) < moodAffinity($1) } ?? .calm
     }
 
+    func timbreSimilarity(to other: AudioProfile) -> Float? {
+        guard let a = timbre, let b = other.timbre, a.count == 12, b.count == 12 else { return nil }
+        var dot: Float = 0
+        var na: Float = 0
+        var nb: Float = 0
+        for i in 0..<12 {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        let denom = sqrtf(na) * sqrtf(nb)
+        guard denom >= 1e-6 else { return nil }
+        return min(1, max(-1, dot / denom))
+    }
+
     func distance(to other: AudioProfile) -> Float {
-        let de = energy - other.energy
-        let db = bass - other.bass
-        let dbr = (brightness - other.brightness) * 0.8
-        let dp = (pulse - other.pulse) * 0.7
-        let dt = ((tempo - other.tempo) / 80) * 0.6
-        return sqrtf(de * de + db * db + dbr * dbr + dp * dp + dt * dt)
+        let de = abs(energy - other.energy) * 0.36
+        let db = abs(bass - other.bass) * 0.34
+        let dp = abs(pulse - other.pulse) * 0.16
+        let dbr = abs(brightness - other.brightness) * 0.14
+        let scalar = min(1, max(0, de + db + dp + dbr))
+        guard let sim = timbreSimilarity(to: other) else { return scalar }
+        let timbreDist = min(1, max(0, (1 - sim) * 0.5))
+        return min(1, max(0, 0.70 * scalar + 0.30 * timbreDist))
     }
 
     static func average(_ list: [AudioProfile]) -> AudioProfile? {
         guard !list.isEmpty else { return nil }
         let n = Float(list.count)
+        let vocals = list.compactMap(\.vocal)
+        let avgVocal: Float? = vocals.isEmpty ? nil : vocals.reduce(0, +) / Float(vocals.count)
+        let timbres = list.compactMap { $0.timbre?.count == 12 ? $0.timbre : nil }
+        var avgTimbre: [Float]? = nil
+        if !timbres.isEmpty {
+            var sum = [Float](repeating: 0, count: 12)
+            for t in timbres {
+                for i in 0..<12 { sum[i] += t[i] }
+            }
+            let norm = sqrtf(sum.reduce(0) { $0 + $1 * $1 })
+            if norm > 1e-6 { avgTimbre = sum.map { $0 / norm } }
+        }
         let tmp = AudioProfile(
             energy: list.reduce(0) { $0 + $1.energy } / n,
             bass: list.reduce(0) { $0 + $1.bass } / n,
             brightness: list.reduce(0) { $0 + $1.brightness } / n,
             tempo: list.reduce(0) { $0 + $1.tempo } / n,
             pulse: list.reduce(0) { $0 + $1.pulse } / n,
-            mood: .calm
+            mood: .calm,
+            vocal: avgVocal,
+            timbre: avgTimbre
         )
-        return AudioProfile(energy: tmp.energy, bass: tmp.bass, brightness: tmp.brightness, tempo: tmp.tempo, pulse: tmp.pulse, mood: tmp.bestMood())
+        return AudioProfile(
+            energy: tmp.energy,
+            bass: tmp.bass,
+            brightness: tmp.brightness,
+            tempo: tmp.tempo,
+            pulse: tmp.pulse,
+            mood: tmp.bestMood(),
+            vocal: avgVocal,
+            timbre: avgTimbre
+        )
     }
 }
 
@@ -1796,23 +1869,37 @@ final class StreamingAudioAnalyzer {
     private static let minFinalizeFrames = 10 * framesPerSec
     private static let targetReadyFrames = 45 * framesPerSec
     private static let maxFrames = 90 * framesPerSec
+    private static let timbreWin = 512
+    private static let timbreBands: [Float] = [55, 85, 130, 200, 310, 480, 740, 1150, 1780, 2750, 4200, 5100]
 
     private struct FrameStat {
         var rms: Float
         var bassRms: Float
         var highRms: Float
+        var vocalRms: Float
         var zcrHz: Float
     }
 
     private let channels: Int
     private let rate: Int
     private let frameSamples: Int
-    private let lpAlpha: Float
-    private let hpAlpha: Float
+    private let alphaLp: Float
+    private let alphaHp: Float
+    private let alphaVHp: Float
+    private let alphaVLp: Float
+    private let timbreHann: [Float]
+    private let timbreCoeffs: [Float]
 
-    private var lp: Float = 0
-    private var hp: Float = 0
-    private var prevIn: Float = 0
+    private var timbreBuf = [Float](repeating: 0, count: StreamingAudioAnalyzer.timbreWin)
+    private var timbrePos = 0
+    private var timbreSums = [Double](repeating: 0, count: 12)
+    private var timbreBlocks = 0
+
+    private var lp1: Float = 0
+    private var lp2: Float = 0
+    private var lpHi: Float = 0
+    private var vHpLp: Float = 0
+    private var vLp: Float = 0
     private var prevMono: Float = 0
     private var chAcc: Float = 0
     private var chPos = 0
@@ -1820,6 +1907,7 @@ final class StreamingAudioAnalyzer {
     private var sumSq: Float = 0
     private var bassSq: Float = 0
     private var highSq: Float = 0
+    private var vocalSq: Float = 0
     private var zcrCount = 0
     private var frames: [FrameStat] = []
 
@@ -1827,11 +1915,19 @@ final class StreamingAudioAnalyzer {
         self.channels = max(1, channels)
         self.rate = max(8_000, sampleRate)
         self.frameSamples = max(1, self.rate / Self.framesPerSec)
-        let dt = 1.0 / Float(self.rate)
-        let rcLow = 1.0 / (2.0 * Float.pi * 160.0)
-        self.lpAlpha = dt / (rcLow + dt)
-        let rcHigh = 1.0 / (2.0 * Float.pi * 2200.0)
-        self.hpAlpha = rcHigh / (rcHigh + dt)
+        self.alphaLp = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / Double(self.rate)))
+        self.alphaHp = Float(1.0 - exp(-2.0 * Double.pi * 2000.0 / Double(self.rate)))
+        self.alphaVHp = Float(1.0 - exp(-2.0 * Double.pi * 300.0 / Double(self.rate)))
+        self.alphaVLp = Float(1.0 - exp(-2.0 * Double.pi * 3400.0 / Double(self.rate)))
+        self.timbreHann = (0..<Self.timbreWin).map { i in
+            Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(i) / Double(Self.timbreWin - 1))))
+        }
+        let sampleRateD = Double(self.rate)
+        self.timbreCoeffs = Self.timbreBands.map { bandHz in
+            let hz = Double(min(bandHz, Float(self.rate) * 0.47))
+            let k = (Double(Self.timbreWin) * hz / sampleRateD).rounded()
+            return Float(2.0 * cos(2.0 * Double.pi * k / Double(Self.timbreWin)))
+        }
         self.frames.reserveCapacity(Self.targetReadyFrames)
     }
 
@@ -1848,19 +1944,55 @@ final class StreamingAudioAnalyzer {
 
     func pushMono(_ mono: Float) {
         guard frames.count < Self.maxFrames else { return }
-        lp += lpAlpha * (mono - lp)
-        let bass = lp
-        hp = hpAlpha * (hp + mono - prevIn)
-        prevIn = mono
-        let high = hp
-        if (mono >= 0 && prevMono < 0) || (mono < 0 && prevMono >= 0) {
+        let x = min(2, max(-2, mono))
+
+        lp1 += alphaLp * (x - lp1)
+        lp2 += alphaLp * (lp1 - lp2)
+        let bass = lp2
+
+        lpHi += alphaHp * (x - lpHi)
+        let high = x - lpHi
+
+        vHpLp += alphaVHp * (x - vHpLp)
+        let vAfterHp = x - vHpLp
+        vLp += alphaVLp * (vAfterHp - vLp)
+        let vocal = vLp
+
+        if (x >= 0 && prevMono < 0) || (x < 0 && prevMono >= 0) {
             zcrCount += 1
         }
-        prevMono = mono
-        sumSq += mono * mono
+        prevMono = x
+
+        sumSq += x * x
         bassSq += bass * bass
         highSq += high * high
+        vocalSq += vocal * vocal
         curCount += 1
+
+        timbreBuf[timbrePos] = x
+        timbrePos += 1
+        if timbrePos >= Self.timbreWin {
+            var blockSq: Float = 0
+            for s in timbreBuf { blockSq += s * s }
+            let blockRms = sqrtf(blockSq / Float(Self.timbreWin))
+            if blockRms > 0.003 {
+                for b in 0..<12 {
+                    let coeff = timbreCoeffs[b]
+                    var s1: Float = 0
+                    var s2: Float = 0
+                    for i in 0..<Self.timbreWin {
+                        let s0 = (timbreBuf[i] * timbreHann[i]) + coeff * s1 - s2
+                        s2 = s1
+                        s1 = s0
+                    }
+                    let power = max(0, s1 * s1 + s2 * s2 - coeff * s1 * s2) / Float(Self.timbreWin)
+                    timbreSums[b] += log10(Double(power) + 1e-8)
+                }
+                timbreBlocks += 1
+            }
+            timbrePos = 0
+        }
+
         if curCount >= frameSamples {
             let n = Float(curCount)
             let secs = n / Float(rate)
@@ -1868,18 +2000,30 @@ final class StreamingAudioAnalyzer {
                 rms: sqrtf(sumSq / n),
                 bassRms: sqrtf(bassSq / n),
                 highRms: sqrtf(highSq / n),
+                vocalRms: sqrtf(vocalSq / n),
                 zcrHz: (Float(zcrCount) / secs) * 0.5
             ))
             curCount = 0
             sumSq = 0
             bassSq = 0
             highSq = 0
+            vocalSq = 0
             zcrCount = 0
         }
     }
 
     var isReady: Bool { frames.count >= Self.targetReadyFrames }
     var hasMinimum: Bool { frames.count >= Self.minFinalizeFrames }
+
+    private func finalizeTimbre() -> [Float]? {
+        guard timbreBlocks >= 8 else { return nil }
+        var vec = timbreSums.map { $0 / Double(timbreBlocks) }
+        let mean = vec.reduce(0, +) / 12.0
+        for i in 0..<12 { vec[i] -= mean }
+        let norm = sqrt(vec.reduce(0) { $0 + $1 * $1 })
+        guard norm >= 1e-6 else { return nil }
+        return vec.map { Float($0 / norm) }
+    }
 
     func finalizeProfile() -> AudioProfile? {
         let active = frames.filter { $0.rms > 0.003 }
@@ -1896,10 +2040,11 @@ final class StreamingAudioAnalyzer {
         let bassP85 = percentile(active.map(\.bassRms), 0.85)
         let bassRatioP75 = percentile(active.map { $0.bassRms / max(1e-6, $0.rms) }, 0.75)
         let highRatioP50 = percentile(active.map { $0.highRms / max(1e-6, $0.rms) }, 0.50)
+        let vocalRatioP50 = percentile(active.map { $0.vocalRms / max(1e-6, $0.rms) }, 0.50)
         let zcrP50 = percentile(active.map(\.zcrHz), 0.50)
 
         let rmsDb = 20 * log10f(max(1e-6, rmsP75))
-        let rmsScore = min(1, max(0, (rmsDb + 26) / 19))
+        let loudnessScore = Float(pow(Double(min(1, max(0, (rmsDb + 26) / 21))), 1.15))
 
         let bassDb = 20 * log10f(max(1e-6, bassP85))
         let bassLevel = min(1, max(0, (bassDb + 26) / 18))
@@ -1910,15 +2055,51 @@ final class StreamingAudioAnalyzer {
         let zcrScore = min(1, max(0, (zcrP50 - 180) / 1800))
         let brightness = min(1, max(0, 0.65 * highScore + 0.35 * zcrScore))
 
-        let (tempo, pulse) = Self.estimateTempo(frames)
-        let energy = min(1, max(0, 0.60 * rmsScore + 0.25 * pulse + 0.15 * bass))
+        let (tempo, pulse, meanOnset) = Self.estimateTempo(frames)
+        let onsetNorm = min(1, max(0, meanOnset / max(1e-4, rmsP75)))
+        let onsetScore = min(1, max(0, (onsetNorm - 0.04) / 0.24))
+        let energy = min(1, max(0, 0.40 * loudnessScore + 0.25 * onsetScore + 0.20 * pulse + 0.15 * bass))
 
-        let base = AudioProfile(energy: energy, bass: bass, brightness: brightness, tempo: tempo, pulse: pulse, mood: .calm)
-        return AudioProfile(energy: energy, bass: bass, brightness: brightness, tempo: tempo, pulse: pulse, mood: base.bestMood())
+        let modVals: [Float]
+        if active.count >= 5 {
+            modVals = (0...(active.count - 5)).map { i in
+                let a = active[i].vocalRms
+                let b = active[i + 4].vocalRms
+                return abs(b - a) / (a + b + 1e-4)
+            }
+        } else {
+            modVals = []
+        }
+        let modP75 = percentile(modVals, 0.75)
+        let modScore = min(1, max(0, (modP75 - 0.05) / 0.28))
+        let vocalRatioScore = min(1, max(0, (vocalRatioP50 - 0.15) / 0.45))
+        let vocal = min(1, max(0, vocalRatioScore * (0.20 + 0.80 * modScore)))
+
+        let timbre = finalizeTimbre()
+        let base = AudioProfile(
+            energy: energy,
+            bass: bass,
+            brightness: brightness,
+            tempo: tempo,
+            pulse: pulse,
+            mood: .calm,
+            vocal: vocal,
+            timbre: timbre
+        )
+        return AudioProfile(
+            energy: energy,
+            bass: bass,
+            brightness: brightness,
+            tempo: tempo,
+            pulse: pulse,
+            mood: base.bestMood(),
+            vocal: vocal,
+            timbre: timbre
+        )
     }
 
-    private static func estimateTempo(_ all: [FrameStat]) -> (Float, Float) {
-        guard all.count >= 4 * framesPerSec else { return (100, 0) }
+    private static func estimateTempo(_ all: [FrameStat]) -> (Float, Float, Float) {
+        guard all.count >= 4 * framesPerSec else { return (100, 0, 0) }
         var onsets = [Float](repeating: 0, count: all.count - 1)
         var sum: Float = 0
         for i in 0..<onsets.count {
@@ -1933,16 +2114,21 @@ final class StreamingAudioAnalyzer {
             onsets[i] = centered
             denom += centered * centered
         }
-        guard denom >= 1e-6 else { return (90, 0) }
+        guard denom >= 1e-6 else { return (90, 0, mean) }
         var bestLag = 20
+        var bestWeighted: Float = 0
         var bestCorr: Float = 0
         let maxLag = min(40, onsets.count / 2)
         if 12 <= maxLag {
             for lag in 12...maxLag {
                 var num: Float = 0
                 for i in 0..<(onsets.count - lag) { num += onsets[i] * onsets[i + lag] }
-                let corr = num / denom
-                if corr > bestCorr {
+                let corr = min(1, max(0, num / denom))
+                let bpm = Float(framesPerSec * 60) / Float(lag)
+                let prior = Float(exp(-0.5 * pow(log(Double(bpm / 118)) / 0.38, 2.0)))
+                let weighted = corr * prior
+                if weighted > bestWeighted {
+                    bestWeighted = weighted
                     bestCorr = corr
                     bestLag = lag
                 }
@@ -1950,7 +2136,144 @@ final class StreamingAudioAnalyzer {
         }
         let tempo = min(200, max(60, Float(framesPerSec * 60) / Float(bestLag)))
         let pulse = min(1, max(0, bestCorr * 1.45))
-        return (tempo, pulse)
+        return (tempo, pulse, mean)
+    }
+}
+
+enum WaveDiversity {
+    case any, favorite, discover, popular
+}
+
+enum WaveLanguage: String {
+    case russian, foreign, instrumental
+
+    init?(wire: String?) {
+        guard let clean = wire?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !clean.isEmpty else {
+            return nil
+        }
+        self.init(rawValue: clean)
+    }
+}
+
+func waveGenreFamily(_ code: String) -> String {
+    switch code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "rusrock", "rock", "allrock", "punk", "indie", "local-indie", "metal", "alternative",
+         "postpunk", "grunge", "hardrock", "hard-rock", "progrock", "folkrock", "newwave", "stonerrock":
+        return "rock"
+    case "rap", "rusrap", "foreignrap", "hiphop", "hip-hop", "trap", "phonk":
+        return "rap"
+    case "pop", "ruspop", "dance", "disco", "kpop", "estrada", "rusestrada", "shanson":
+        return "pop"
+    case "electronics", "electronic", "house", "techno", "edm", "dnb", "trance", "dubstep",
+         "ambient", "lofi", "lo-fi", "synthpop", "idm", "breakbeat":
+        return "electronic"
+    case "jazz", "blues", "soul", "rnb", "funk":
+        return "jazz_soul"
+    case "classical", "neoclassical", "soundtrack", "instrumental", "classic":
+        return "classical"
+    case "folk", "rusfolk", "ethnic", "bard":
+        return "folk"
+    default:
+        return "other"
+    }
+}
+
+struct WaveContext {
+    var targetMood: AudioMood? = nil
+    var diversity: WaveDiversity = .any
+    var focusArtist: String? = nil
+    var blockedWave = false
+    var centroid: AudioProfile? = nil
+    var targetGenres: Set<String> = []
+    var targetLanguage: WaveLanguage? = nil
+    var targetEpoch: ClosedRange<Int>? = nil
+    var recentGenres: [String: Float] = [:]
+    var recentGenreTracks: Int = 0
+    var yandexEnergy: Float? = nil
+    var yandexBpm: Float? = nil
+    var repelledArtists: Set<String> = []
+    var repelledGenres: Set<String> = []
+
+    static func fromSeeds(
+        _ seeds: [String],
+        recentProfiles: [AudioProfile],
+        recentTracks: [Track] = [],
+        repelledArtists: Set<String> = [],
+        repelledGenres: Set<String> = []
+    ) -> WaveContext {
+        var ctx = WaveContext()
+        ctx.repelledArtists = repelledArtists
+        ctx.repelledGenres = repelledGenres
+        for seed in seeds {
+            switch seed {
+            case "settingMoodEnergy:sad", "mood:sad": ctx.targetMood = .sad
+            case "settingMoodEnergy:calm", "activity:fall-asleep", "activity:work-background", "mood:calm", "mood:chill": ctx.targetMood = .calm
+            case "settingMoodEnergy:active", "activity:workout", "activity:wake-up", "mood:energetic", "mood:workout": ctx.targetMood = .active
+            case "settingMoodEnergy:fun", "activity:road-trip", "mood:happy", "mood:party": ctx.targetMood = .fun
+            case "settingDiversity:favorite": ctx.diversity = .favorite
+            case "settingDiversity:discover": ctx.diversity = .discover
+            case "settingDiversity:popular": ctx.diversity = .popular
+            case "settingLanguage:russian": ctx.targetLanguage = .russian
+            case "settingLanguage:not-russian": ctx.targetLanguage = .foreign
+            case "settingLanguage:without-words": ctx.targetLanguage = .instrumental
+            case "epoch:seventies": ctx.targetEpoch = 1970...1979
+            case "epoch:eighties": ctx.targetEpoch = 1980...1989
+            case "epoch:nineties": ctx.targetEpoch = 1990...1999
+            case "epoch:twothousands": ctx.targetEpoch = 2000...2009
+            case "epoch:twenty-tens": ctx.targetEpoch = 2010...2019
+            case "epoch:twenty-twenties": ctx.targetEpoch = 2020...2029
+            case "epoch:new": ctx.targetEpoch = 2023...2100
+            default:
+                if seed.hasPrefix("artist:") {
+                    let artist = String(seed.dropFirst("artist:".count))
+                    if !artist.isEmpty { ctx.focusArtist = artist }
+                } else if seed.hasPrefix("genre:") {
+                    let g = String(seed.dropFirst("genre:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !g.isEmpty { ctx.targetGenres.insert(g) }
+                } else if seed.contains("children") || seed.contains("podcast") || seed.contains("audiobook") {
+                    ctx.blockedWave = true
+                } else if seed.hasPrefix("mix-by-mood:") {
+                    let part = String(seed.dropFirst("mix-by-mood:".count))
+                    if part.contains("sad") { ctx.targetMood = .sad }
+                    else if part.contains("calm") || part.contains("chill") { ctx.targetMood = .calm }
+                    else if part.contains("fun") || part.contains("happy") { ctx.targetMood = .fun }
+                    else if part.contains("active") || part.contains("energetic") { ctx.targetMood = .active }
+                }
+            }
+        }
+        var recentGenres: [String: Float] = [:]
+        var recentGenreTracks = 0
+        var eSum: Double = 0
+        var eCnt = 0
+        var bSum: Double = 0
+        var bCnt = 0
+        let nTracks = max(1, recentTracks.count)
+        for (idx, t) in recentTracks.enumerated() {
+            let recency = Float(0.6) + Float(0.4) * (Float(idx + 1) / Float(nTracks))
+            if let gs = t.genres, !gs.isEmpty {
+                recentGenreTracks += 1
+                for raw in gs {
+                    let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !code.isEmpty {
+                        recentGenres[code, default: 0] += recency
+                    }
+                }
+            }
+            if let e = t.waveEnergy, e.isFinite {
+                eSum += e
+                eCnt += 1
+            }
+            if let b = t.waveBpm, b >= 30 && b <= 240 {
+                bSum += b
+                bCnt += 1
+            }
+        }
+        ctx.recentGenres = recentGenres
+        ctx.recentGenreTracks = recentGenreTracks
+        ctx.yandexEnergy = eCnt > 0 ? min(1, max(0, Float(eSum / Double(eCnt)))) : nil
+        ctx.yandexBpm = bCnt > 0 ? Float(bSum / Double(bCnt)) : nil
+        ctx.centroid = AudioProfile.average(recentProfiles)
+        return ctx
     }
 }
 

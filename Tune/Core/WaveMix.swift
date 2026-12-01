@@ -28,6 +28,7 @@ final class WaveMix {
         ownUsed = []
         ownLast = false
         restoredGap = Self.gap()
+        WaveTaste.shared.resetWaveSession()
     }
 
     func refill(queue: [Track], seeds: [String] = []) {
@@ -45,7 +46,20 @@ final class WaveMix {
     private func makeContext(queue: [Track], seeds: [String]) -> WaveContext {
         let activeSeeds = seeds.isEmpty ? ["user:onyourwave"] : seeds
         let recentProfiles = queue.suffix(12).compactMap { AudioProfileStore.shared.get($0.id) }
-        return WaveContext.fromSeeds(activeSeeds, recentProfiles: recentProfiles)
+        let repelled = WaveTaste.shared.sessionRepelled()
+        return WaveContext.fromSeeds(
+            activeSeeds,
+            recentProfiles: recentProfiles,
+            recentTracks: Array(queue.suffix(8)),
+            repelledArtists: repelled.artists,
+            repelledGenres: repelled.genres
+        )
+    }
+
+    private func combinedLikedArtists() -> [String] {
+        var seen = Set<String>()
+        return (WaveTaste.shared.likedArtists() + Array(Session.shared.likedArtists))
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     private func recentHistoryIDs() -> Set<String> {
@@ -75,7 +89,7 @@ final class WaveMix {
         let session = Session.shared
         let historyIDs = recentHistoryIDs()
         let recent = recentArtistInfo(queue)
-        let likedArtists = WaveTaste.shared.likedArtists()
+        let likedArtists = combinedLikedArtists()
         let candidates: [(Track, Double)] = own.compactMap { track in
             guard !ownUsed.contains(track.id), !known.contains(track.id), !session.disliked.contains(track.id) else {
                 return nil
@@ -139,12 +153,13 @@ final class WaveMix {
         restoredGap = max(restoredGap - count, 0)
         guard restoredGap == 0 else { return nil }
         let recent = recentArtistInfo(queue)
-        let likedArtists = WaveTaste.shared.likedArtists()
+        let likedArtists = combinedLikedArtists()
         let historyIDs = recentHistoryIDs()
         let session = Session.shared
         let candidates: [(Track, Double)] = pool.compactMap { track in
             let isSynthetic = TuneCatalogID.isSyntheticTrack(track.id)
             if isSynthetic && !Settings.catalog { return nil }
+            if !isSynthetic && track.yandexAvailable != false { return nil }
             guard !known.contains(track.id), !session.disliked.contains(track.id), Uncensor.shared.hasAudio(track.id),
                   !WaveTaste.shared.played(track.id) else { return nil }
             guard let score = WaveTaste.shared.scoreWaveCandidate(
@@ -185,7 +200,7 @@ final class WaveMix {
         }
         let recent = recentArtistInfo(queue)
         let focusSeeds = seeds.compactMap { $0.hasPrefix("artist:") ? String($0.dropFirst("artist:".count)) : nil }
-        WaveTaste.shared.loadSimilar(focusSeeds + WaveTaste.shared.likedArtists() + Array(recent.ids))
+        WaveTaste.shared.loadSimilar(focusSeeds + combinedLikedArtists() + Array(recent.ids))
         guard Settings.uncensor else { return }
         if let restoredAt, Date().timeIntervalSince(restoredAt) < Self.restoredTTL { return }
         let listed = Uncensor.shared.fileIds()

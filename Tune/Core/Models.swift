@@ -110,6 +110,18 @@ struct Track: Codable, Hashable, Identifiable {
     var yandexAvailable: Bool? = nil
     /// Аудиофайл берётся из дополнительного каталога Tune.
     var catalog: Bool? = nil
+    /// Жанры трека/альбома (в кодах Яндекс Музыки).
+    var genres: [String]? = nil
+    /// Год релиза трека или альбома.
+    var year: Int? = nil
+    /// Язык трека для Волны ("russian", "foreign", "instrumental").
+    var language: String? = nil
+    /// BPM из trackParameters Волны Яндекса.
+    var waveBpm: Double? = nil
+    /// Энергия из trackParameters Волны Яндекса (0..1).
+    var waveEnergy: Double? = nil
+    /// Похожие артисты из метаданных каталога Tune.
+    var similarArtists: [String]? = nil
 
     var isCatalog: Bool { catalog == true }
 

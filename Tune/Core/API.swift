@@ -140,6 +140,20 @@ final class API {
         }
         let cover = value["coverUri"].string ?? album["coverUri"].string ?? album["cover"]["uri"].string
         let lyrics = value["lyricsInfo"]
+        var genres: [String] = []
+        for raw in value["genres"].array.compactMap(\.string) {
+            let code = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !code.isEmpty, !genres.contains(code) { genres.append(code) }
+        }
+        if let albumGenre = album["genre"].string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !albumGenre.isEmpty, !genres.contains(albumGenre) {
+            genres.append(albumGenre)
+        }
+        let parsedYear = value["year"].int ?? album["year"].int
+        let year = (parsedYear ?? 0) > 0 ? parsedYear : nil
+        let rawLang = value["language"].string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let language = (rawLang?.isEmpty == false) ? rawLang : nil
+        let similarArtists = value["similarArtists"].array.compactMap(\.idText)
         return Track(
             id: id,
             title: title,
@@ -162,7 +176,11 @@ final class API {
             mixFade: value["type"].string == "music" ? FadePoints.parse(value["mixFade"]) : nil,
             ugc: value["trackSource"].string.map { $0 == "UGC" },
             yandexAvailable: source["available"].bool,
-            catalog: catalog ? true : nil)
+            catalog: catalog ? true : nil,
+            genres: genres.isEmpty ? nil : genres,
+            year: year,
+            language: language,
+            similarArtists: similarArtists.isEmpty ? nil : similarArtists)
     }
 
     private static func parsePlaylist(_ value: JSON, owner: String) -> Playlist? {
@@ -273,6 +291,13 @@ final class API {
         return value["sequence"].array.compactMap { item in
             guard var track = parseTrack(item["track"]) else { return nil }
             track.batch = batch
+            let tp = item["trackParameters"]
+            if let bpm = tp["bpm"].double, bpm.isFinite, bpm > 0 {
+                track.waveBpm = bpm
+            }
+            if let energy = tp["energy"].double, energy.isFinite {
+                track.waveEnergy = min(1, max(0, energy))
+            }
             return track
         }
     }
