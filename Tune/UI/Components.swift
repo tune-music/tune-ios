@@ -586,13 +586,11 @@ struct TrackMenu: View {
                 Label(blocked ? "Снова рекомендовать исполнителя" : "Не рекомендовать исполнителя", systemImage: blocked ? "person.crop.circle.badge.checkmark" : "person.crop.circle.badge.xmark")
             }
         }
-        if !TuneCatalogID.isSyntheticTrack(track.id) {
-            Button {
-                player.playWave(seeds: ["track:\(track.id)"], name: "Волна по треку «\(track.title)»")
-                done()
-            } label: {
-                Label("Волна по треку", systemImage: "dot.radiowaves.left.and.right")
-            }
+        Button {
+            player.playWave(seeds: ["track:\(track.id)"], name: "Волна по треку «\(track.title)»")
+            done()
+        } label: {
+            Label("Волна по треку", systemImage: "dot.radiowaves.left.and.right")
         }
         if let url = track.shareURL {
             ShareLink(item: url) {
@@ -1092,6 +1090,13 @@ struct HomeCard: View {
             } label: {
                 Label(liked ? "Убрать из коллекции" : "В коллекцию", systemImage: liked ? "heart.slash" : "heart")
             }
+            if card.kind != "podcast" && card.kind != "audiobook" {
+                Button {
+                    Player.shared.playWave(seeds: ["album:\(card.id)"], name: "Волна по альбому «\(card.title)»")
+                } label: {
+                    Label("Волна по альбому", systemImage: "dot.radiowaves.left.and.right")
+                }
+            }
             if !TuneCatalogID.isSyntheticAlbum(card.id), let url = URL(string: "https://music.yandex.ru/album/\(card.id)") {
                 ShareLink(item: url) {
                     Label("Поделиться", systemImage: "square.and.arrow.up")
@@ -1104,12 +1109,10 @@ struct HomeCard: View {
             } label: {
                 Label(liked ? "Убрать из коллекции" : "В коллекцию", systemImage: liked ? "heart.slash" : "heart")
             }
-            if !TuneCatalogID.isSyntheticArtist(card.id) {
-                Button {
-                    Player.shared.playWave(seeds: ["artist:\(card.id)"], name: card.title)
-                } label: {
-                    Label("Волна по исполнителю", systemImage: "dot.radiowaves.left.and.right")
-                }
+            Button {
+                Player.shared.playWave(seeds: ["artist:\(card.id)"], name: card.title)
+            } label: {
+                Label("Волна по исполнителю", systemImage: "dot.radiowaves.left.and.right")
             }
         case .playlist(let playlist):
             if !session.playlists.contains(where: { $0.id == playlist.id }) {

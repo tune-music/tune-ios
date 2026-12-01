@@ -1726,17 +1726,35 @@ final class API {
     }
 
     func waveNew(seeds: [String]) async throws -> Wave {
-        let isSyntheticSeed: (String) -> Bool = { seed in
-            if seed.hasPrefix("track:") { return TuneCatalogID.isSyntheticTrack(String(seed.dropFirst("track:".count))) }
-            if seed.hasPrefix("artist:") { return TuneCatalogID.isSyntheticArtist(String(seed.dropFirst("artist:".count))) }
-            return false
+        let resolved = Uncensor.shared.resolveWaveSeeds(seeds)
+        func fetchWave(_ asked: [String]) async throws -> Wave {
+            let value = result(try await post("rotor/session/new", json: ["seeds": asked, "includeTracksInResponse": true, "allowExplicit": true]))
+            guard let session = value["radioSessionId"].string else { throw APIError.server("Яндекс не запустил волну") }
+            return Wave(session: session, tracks: Self.parseSequence(value))
         }
-        if !seeds.isEmpty && seeds.allSatisfy(isSyntheticSeed) {
-            throw APIError.server("Волна недоступна для треков каталога Tune")
+        var wave: Wave
+        do {
+            wave = try await fetchWave(resolved.yandexSeeds)
+            if resolved.synthetic && wave.tracks.isEmpty && resolved.fallbackSeeds != resolved.yandexSeeds {
+                wave = (try? await fetchWave(resolved.fallbackSeeds)) ?? wave
+            }
+        } catch {
+            guard resolved.synthetic else { throw error }
+            do {
+                wave = try await fetchWave(resolved.fallbackSeeds)
+            } catch {
+                wave = try await fetchWave(["user:onyourwave"])
+            }
         }
-        let value = result(try await post("rotor/session/new", json: ["seeds": seeds, "includeTracksInResponse": true, "allowExplicit": true]))
-        guard let session = value["radioSessionId"].string else { throw APIError.server("Яндекс не запустил волну") }
-        return Wave(session: session, tracks: Self.parseSequence(value))
+        if resolved.synthetic,
+           let leadID = resolved.leadingTrackID,
+           let leadJSON = Uncensor.shared.catalogTrack(leadID),
+           var leadTrack = Self.parseTrack(leadJSON),
+           !wave.tracks.contains(where: { $0.id == leadID }) {
+            leadTrack.batch = nil
+            wave.tracks.insert(leadTrack, at: 0)
+        }
+        return wave
     }
 
     /// Номера похожих исполнителей.

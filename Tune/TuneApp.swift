@@ -202,7 +202,10 @@ struct RootView: View {
                 Uncensor.shared.refreshCatalogIfNeeded()
                 Ynison.shared.updateConnection()
                 Player.shared.refreshPlaybackActivity()
-                if !Demo.on, !Settings.offlineMode { Downloads.shared.resumeAssets() }
+                if !Demo.on, !Settings.offlineMode {
+                    Downloads.shared.resumeAssets()
+                    Downloads.shared.syncReplacements()
+                }
                 Task {
                     async let update: Void = Updater.shared.check()
                     if !Demo.on, !Settings.offlineMode { await session.refresh() }
@@ -226,6 +229,7 @@ struct RootView: View {
             Ynison.shared.updateConnection()
             guard online, !Settings.offlineMode else { return }
             Downloads.shared.resumeAssets()
+            Downloads.shared.syncReplacements()
             session.syncRestoredLikes()
             Uploads.shared.resume()
             if session.offline { Task { await session.refresh() } }

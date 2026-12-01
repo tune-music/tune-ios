@@ -25,6 +25,7 @@ struct CatalogTests {
         testTimedMergeChronologicalOrder()
         testAudioAnalyzerAndProfileMoods()
         testWaveV2ContextAndCatalogIsolation()
+        testSyntheticWaveSeedResolution()
         testChronologicalHistoryMerge()
         print("Catalog unit checks passed")
     }
@@ -769,6 +770,87 @@ struct CatalogTests {
         assertCheck(ctx.recentGenres["rusrock"] != nil && abs((ctx.yandexEnergy ?? 0) - 0.70) < 0.01 && ctx.yandexBpm == 128, "Recent Yandex trackParameters mismatch")
         assertCheck(ctx.repelledArtists.contains("pharaoh") && ctx.repelledGenres.contains("rusrap"), "Repelled state mismatch")
         assertCheck(waveGenreFamily("local-indie") == "rock", "Expected local-indie to map to rock family")
+    }
+
+    private static func testSyntheticWaveSeedResolution() {
+        let fckRoot: [String: Any] = [
+            "sources": [[
+                "tracks": ["9000000002": ["title": "Old"]],
+                "tracksStorages": [[
+                    "urlTemplate": "https://fck.example.org/%%.mp3",
+                    "trackIds": ["9000000002"]
+                ]]
+            ]]
+        ]
+        let catRoot: [String: Any] = [
+            "sources": [[
+                "tracks": [
+                    "9000000002": [
+                        "title": "Real Artist Synthetic",
+                        "artists": [["id": 453589, "name": "Валентин Стрыкало"]]
+                    ],
+                    "9000000003": [
+                        "title": "Similar Artist Synthetic",
+                        "artists": [["id": 90000001, "name": "Syn Artist"]],
+                        "similarArtists": ["5399221"]
+                    ],
+                    "9000000004": [
+                        "title": "Genre Only Synthetic",
+                        "artists": [["id": 90000001, "name": "Syn Artist"]],
+                        "genres": ["local-indie"],
+                        "language": "russian",
+                        "audioProfile": ["energy": 0.85, "bass": 0.75, "brightness": 0.55, "tempo": 128, "pulse": 0.72, "mood": "active"]
+                    ]
+                ],
+                "albums": [
+                    "900000001": [
+                        "title": "Syn Album",
+                        "artists": [["id": 90000001, "name": "Syn Artist"]],
+                        "volumes": [["9000000004"]]
+                    ]
+                ],
+                "artists": [
+                    "90000001": ["name": "Syn Artist"]
+                ],
+                "artistsInsertions": [
+                    "90000001": ["tracks": ["9000000003"], "albums": ["900000001"]]
+                ],
+                "tracksStorages": [[
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "trackIds": ["9000000002", "9000000003", "9000000004"]
+                ]]
+            ]]
+        ]
+        let state = CatalogState()
+        state.setFck(fckRoot)
+        state.setCatalog(catRoot)
+
+        let t1 = state.resolveWaveSeeds(["track:9000000002"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(t1.synthetic && t1.yandexSeeds == ["artist:453589"] && t1.leadingTrackID == "9000000002", "Track with real artist mismatch: \(t1)")
+
+        let t2 = state.resolveWaveSeeds(["track:9000000003"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(t2.synthetic && t2.yandexSeeds == ["artist:5399221"] && t2.leadingTrackID == "9000000003", "Track with similarArtists mismatch: \(t2)")
+
+        let t3 = state.resolveWaveSeeds(["track:9000000004"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(
+            t3.synthetic && t3.yandexSeeds == ["genre:local-indie"]
+                && t3.fallbackSeeds.contains("user:onyourwave")
+                && t3.fallbackSeeds.contains("settingMoodEnergy:active")
+                && t3.fallbackSeeds.contains("settingLanguage:russian"),
+            "Genre + fallback seeds mismatch: \(t3)"
+        )
+
+        let alb = state.resolveWaveSeeds(["album:900000001"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(alb.synthetic && alb.yandexSeeds == ["genre:local-indie"] && alb.leadingTrackID == "9000000004", "Synthetic album seed mismatch: \(alb)")
+
+        let art = state.resolveWaveSeeds(["artist:90000001"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(art.synthetic && art.yandexSeeds == ["artist:5399221"] && art.leadingTrackID == "9000000003", "Synthetic artist seed mismatch: \(art)")
+
+        let real = state.resolveWaveSeeds(["track:12345"], uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(!real.synthetic && real.yandexSeeds == ["track:12345"] && real.leadingTrackID == nil, "Real seed must pass through unchanged")
+
+        let canon = state.canonicalAudioURL("9000000002", uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(canon == "https://cat.example.org/9000000002.mp3", "Catalog URL must override FckCensor URL, got \(canon ?? "nil")")
     }
 
     private static func testChronologicalHistoryMerge() {

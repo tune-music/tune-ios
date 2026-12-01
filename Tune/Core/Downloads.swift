@@ -12,6 +12,7 @@ final class Downloads: ObservableObject {
         var bytes: Int64
         var date: Date
         var version: TrackFiles.Version? = nil
+        var sourceURL: String? = nil
     }
 
     /// То, что переживает перезапуск: недокачанное и то, что скачать не вышло.
@@ -34,6 +35,7 @@ final class Downloads: ObservableObject {
 
     private var files: [String: String] = [:]
     private var running: Set<String> = []
+    private var replaceIDs: Set<String> = []
     private let parallel = 2
     private var pendingAssets: Set<String> = []
     private var checkedLyrics: [String: String] = [:]
@@ -80,6 +82,13 @@ final class Downloads: ObservableObject {
             saveAssets()
         }
         BackgroundFetcher.shared.start()
+        let center = NotificationCenter.default
+        center.addObserver(forName: Uncensor.changed, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncReplacements() }
+        }
+        center.addObserver(forName: MetadataOverrides.changed, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncReplacements() }
+        }
         monitor.pathUpdateHandler = { path in
             let expensive = path.isExpensive
             Task { @MainActor in
@@ -87,11 +96,13 @@ final class Downloads: ObservableObject {
                 if downloads.cellular != expensive { downloads.cellular = expensive }
                 downloads.pump()
                 downloads.resumeAssets()
+                downloads.syncReplacements()
             }
         }
         monitor.start(queue: DispatchQueue(label: "tune.network"))
         Task { @MainActor [weak self] in
             self?.resumeAssets()
+            self?.syncReplacements()
         }
     }
 
@@ -162,6 +173,7 @@ final class Downloads: ObservableObject {
         objectWillChange.send()
         pump()
         resumeAssets()
+        syncReplacements()
     }
 
     /// Проверяет обложки и тексты для скачанных треков (включая старые загрузки и смену настроек).
@@ -215,6 +227,47 @@ final class Downloads: ObservableObject {
         savePending()
     }
 
+    func syncReplacements() {
+        guard !Demo.on, !entries.isEmpty else { return }
+        var metaChanged = false
+        var queued = false
+        for i in entries.indices {
+            let oldEntry = entries[i]
+            let id = oldEntry.track.id
+            let refreshed = Uncensor.shared.refreshTrackMetadata(oldEntry.track)
+            if refreshed != oldEntry.track {
+                entries[i].track = refreshed
+                metaChanged = true
+            }
+            guard Uncensor.shared.localAudio(id) == nil,
+                  MetadataOverrides.shared.value(.track, id)?.usePlugin != false else { continue }
+            guard let currentURL = Uncensor.shared.canonicalAudioURL(for: id) else { continue }
+            let savedVersion = oldEntry.version ?? ((oldEntry.track.uncensored || oldEntry.track.isCatalog) ? .uncensored : .yandex)
+            let needsAudio = savedVersion != .uncensored
+                || (oldEntry.sourceURL != nil && oldEntry.sourceURL != currentURL)
+                || (oldEntry.sourceURL == nil && Uncensor.shared.isCatalogTrack(id) && !oldEntry.track.isCatalog)
+            if needsAudio {
+                TrackFiles.remove(id: id, in: Storage.stream)
+                TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(id), in: Storage.stream)
+                if !Connectivity.shared.offline, !holding, !paused, active[id] == nil, !replaceIDs.contains(id) {
+                    replaceIDs.insert(id)
+                    active[id] = 0
+                    failed.removeAll { $0.id == id }
+                    queue.append(refreshed)
+                    queued = true
+                }
+            } else if savedVersion == .uncensored && oldEntry.sourceURL == nil {
+                entries[i].sourceURL = currentURL
+                metaChanged = true
+            }
+        }
+        if metaChanged { save() }
+        if queued {
+            savePending()
+            pump()
+        }
+    }
+
     private func pump() {
         guard !Demo.on, !paused, !holding else { return }
         while running.count < parallel, let track = queue.first(where: { !running.contains($0.id) }) {
@@ -222,6 +275,7 @@ final class Downloads: ObservableObject {
             Task {
                 await fetch(track)
                 running.remove(track.id)
+                replaceIDs.remove(track.id)
                 queue.removeAll { $0.id == track.id }
                 active[track.id] = nil
                 savePending()
@@ -240,12 +294,16 @@ final class Downloads: ObservableObject {
                     self.active[track.id] = value
                 }
             }
-            await ImageLoader.shared.pin(track.cover)
+            let updatedTrack = Uncensor.shared.refreshTrackMetadata(track)
+            let canonURL = source.version == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
+            await ImageLoader.shared.pin(updatedTrack.cover)
             let bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             entries.removeAll { $0.track.id == track.id }
-            entries.insert(Entry(track: track, file: file.lastPathComponent, bytes: bytes, date: Date(), version: source.version), at: 0)
+            entries.insert(Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: Date(), version: source.version, sourceURL: canonURL), at: 0)
             files[track.id] = file.lastPathComponent
             downloadedIds.insert(track.id)
+            TrackFiles.remove(id: track.id, in: Storage.stream)
+            TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(track.id), in: Storage.stream)
             pendingAssets.insert(track.id)
             deferredAssets.remove(track.id)
             checkedLyrics.removeValue(forKey: track.id)
