@@ -417,7 +417,7 @@ final class WaveTaste {
             let candLang = WaveLanguage(wire: track.language)
             switch targetLang {
             case .instrumental:
-                let acousticInst = profile?.vocal.map { $0 < 0.22 } ?? false
+                let acousticInst = (profile?.vocal ?? 1) < 0.22
                 if candLang != .instrumental && !acousticInst { return nil }
             case .russian, .foreign:
                 if candLang != targetLang { return nil }

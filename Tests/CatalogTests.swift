@@ -746,6 +746,12 @@ struct CatalogTests {
             hasLyrics: false,
             unavailable: false,
             uncensored: false,
+            batch: nil,
+            loudness: nil,
+            peak: nil,
+            fade: nil,
+            mixFade: nil,
+            ugc: false,
             genres: ["rusrock"],
             waveBpm: 128,
             waveEnergy: 0.70
@@ -760,7 +766,7 @@ struct CatalogTests {
         assertCheck(!ctx.blockedWave && ctx.targetLanguage == .instrumental, "without-words must map to .instrumental without blocking wave")
         assertCheck(ctx.targetGenres.contains("rusrock"), "Expected genre:rusrock seed")
         assertCheck(ctx.targetEpoch == 2010...2019, "Expected 2010...2019 epoch")
-        assertCheck(ctx.recentGenres["rusrock"] != nil && ctx.yandexEnergy == 0.70 && ctx.yandexBpm == 128, "Recent Yandex trackParameters mismatch")
+        assertCheck(ctx.recentGenres["rusrock"] != nil && abs((ctx.yandexEnergy ?? 0) - 0.70) < 0.01 && ctx.yandexBpm == 128, "Recent Yandex trackParameters mismatch")
         assertCheck(ctx.repelledArtists.contains("pharaoh") && ctx.repelledGenres.contains("rusrap"), "Repelled state mismatch")
         assertCheck(waveGenreFamily("local-indie") == "rock", "Expected local-indie to map to rock family")
     }

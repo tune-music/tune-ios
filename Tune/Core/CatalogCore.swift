@@ -1749,8 +1749,9 @@ struct AudioProfile: Codable, Equatable {
         let br = (dict["brightness"] as? NSNumber)?.floatValue ?? 0.4
         let t = (dict["tempo"] as? NSNumber)?.floatValue ?? 110
         let p = (dict["pulse"] as? NSNumber)?.floatValue ?? 0.35
-        let parsedVocal: Float? = (dict["vocal"] as? NSNumber)?.floatValue.flatMap {
-            $0.isFinite ? min(1, max(0, $0)) : nil
+        var parsedVocal: Float? = nil
+        if let v = (dict["vocal"] as? NSNumber)?.floatValue, v.isFinite {
+            parsedVocal = min(1, max(0, v))
         }
         var parsedTimbre: [Float]? = nil
         if let rawTimbre = dict["timbre"] as? [Any], rawTimbre.count == 12 {
