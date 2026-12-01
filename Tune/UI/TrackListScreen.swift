@@ -1233,8 +1233,21 @@ struct TrackListScreen: View {
 
     @ViewBuilder private var menu: some View {
         if case .album(let id) = kind {
+            if model.album?.kind != "podcast" && model.album?.kind != "audiobook" {
+                Button {
+                    player.playWave(seeds: ["album:\(id)"], name: "Волна по альбому «\(title)»")
+                } label: {
+                    Label("Волна по альбому", systemImage: "dot.radiowaves.left.and.right")
+                }
+            }
             Button { navigate(.replacement(ReplacementTarget(kind: .album, id: id, title: title))) } label: {
                 Label("Подменить альбом", systemImage: "pencil")
+            }
+        } else if case .playlist(let playlist) = kind {
+            Button {
+                player.playWave(seeds: ["playlist:\(playlist.owner)_\(playlist.kind)"], name: "Волна по плейлисту «\(title)»")
+            } label: {
+                Label("Волна по плейлисту", systemImage: "dot.radiowaves.left.and.right")
             }
         }
         if kind == .likes || own {
@@ -1840,10 +1853,8 @@ struct ArtistScreen: View {
                         PlayButton(context: PlayContext(kind: "artist", item: id, name: page.name)) {
                             player.play(page.popular, context: PlayContext(kind: "artist", item: id, name: page.name))
                         }
-                        if !TuneCatalogID.isSyntheticArtist(id) {
-                            RoundButton(symbol: "dot.radiowaves.left.and.right") {
-                                player.playWave(seeds: ["artist:\(id)"], name: page.name)
-                            }
+                        RoundButton(symbol: "dot.radiowaves.left.and.right") {
+                            player.playWave(seeds: ["artist:\(id)"], name: page.name)
                         }
                     }
                     .padding(.top, 12)

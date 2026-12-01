@@ -141,6 +141,7 @@ final class Player: NSObject, ObservableObject {
     private var av = AVPlayer()
     private var spare = AVPlayer()
     private var timeObserver: Any?
+    private weak var observedPlayer: AVPlayer?
     /// Плавный переход: прежний трек затихает, новый набирает громкость.
     private var fadeTask: Task<Void, Never>?
     private var fading: AVPlayer?
@@ -192,6 +193,10 @@ final class Player: NSObject, ObservableObject {
     private var artwork: (id: String, art: MPMediaItemArtwork)?
     private var interrupted = false
     private var lastSave = Date.distantPast
+    private var backgroundedAt: Date?
+    private var itemLoadedAt: Date?
+    private var watchdogTask: Task<Void, Never>?
+    private var watchdogRetried = false
 
     private override init() {
         super.init()
@@ -467,6 +472,9 @@ final class Player: NSObject, ObservableObject {
         generation += 1
         let turn = generation
         let track = queue[target]
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        watchdogRetried = false
         audibleVersion = nil
         pendingSeek = nil
         isPlaying = autoplay
@@ -474,6 +482,7 @@ final class Player: NSObject, ObservableObject {
         progress.position = resume ?? 0
         progress.duration = track.duration
         itemObservation = nil
+        itemLoadedAt = nil
         let out = crossOut
         crossOut = nil
         // Трек мог уже уходить переходом раньше (вернулись к нему кнопкой «назад»): в этот раз
@@ -484,7 +493,8 @@ final class Player: NSObject, ObservableObject {
 
         // Следующий трек уже лежит в запасном проигрывателе: меняем их местами.
         if version == nil, !viaFile, resume == nil, let ready = preloaded, ready.id == track.id,
-           spare.currentItem === ready.item, !sound.needsAudioMix || ready.item.audioMix != nil {
+           spare.currentItem === ready.item, ready.item.status != .failed, spare.status != .failed,
+           !sound.needsAudioMix || ready.item.audioMix != nil {
             preloaded = nil
             audibleVersion = ready.version
             fromPreload = true
@@ -665,6 +675,12 @@ final class Player: NSObject, ObservableObject {
     }
 
     private func attach(_ item: AVPlayerItem, track: Track, resume: Double?) {
+        if av.status == .failed {
+            let savedPlaying = isPlaying
+            resetAudioEngine()
+            isPlaying = savedPlaying
+        }
+        itemLoadedAt = Date()
         if item.audioTimePitchAlgorithm != sound.pitchAlgorithm { item.audioTimePitchAlgorithm = sound.pitchAlgorithm }
         itemObservation = item.observe(\.status) { [weak self] item, _ in
             Task { @MainActor [weak self] in self?.itemChanged(item) }
@@ -716,7 +732,7 @@ final class Player: NSObject, ObservableObject {
     /// приложение, и запрос в последний момент уже не уйдёт), а прошлые треки остаются в очереди.
     private func prepareContinuation() {
         guard !Connectivity.shared.offline, !isWave, continuation == nil, continueTask == nil, repeatMode != .all, !sleepAfterTrack,
-              let last = current, !TuneCatalogID.isSyntheticTrack(last.id), index == queue.count - 1 else { return }
+              let last = current, index == queue.count - 1 else { return }
         let seed = "track:\(last.id)"
         let name = "Волна по треку «\(last.title)»"
         let before = context
@@ -1041,10 +1057,49 @@ final class Player: NSObject, ObservableObject {
         if let track = current { av.volume = Self.level(for: track) }
     }
 
+    private func detachTimeObserver() {
+        if let timeObserver, let observedPlayer {
+            observedPlayer.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        observedPlayer = nil
+    }
+
+    private func resetAudioEngine() {
+        fadeTask?.cancel()
+        fadeTask = nil
+        fading = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        preloaded = nil
+        itemObservation = nil
+        statusObservation = nil
+        detachTimeObserver()
+        av.pause()
+        av.replaceCurrentItem(with: nil)
+        spare.pause()
+        spare.replaceCurrentItem(with: nil)
+        av = AVPlayer()
+        spare = AVPlayer()
+        av.defaultRate = sound.speed
+        spare.defaultRate = sound.speed
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        watch()
+        itemLoadedAt = nil
+        isPlaying = false
+        isBuffering = false
+        pendingSeek = progress.position
+        refreshNowPlaying()
+        Log.shared.add("плеер: сброс аудиосессии и пересоздание AVPlayer")
+    }
+
     /// Следит за играющим проигрывателем: время и состояние буфера.
     private func watch() {
-        if let timeObserver { spare.removeTimeObserver(timeObserver) }
+        detachTimeObserver()
         let source = av
+        observedPlayer = source
         timeObserver = source.addPeriodicTimeObserver(forInterval: CMTime(seconds: Self.tickInterval, preferredTimescale: 600), queue: .main) { [weak self, weak source] time in
             let seconds = time.seconds
             Task { @MainActor [weak self, weak source] in
@@ -1069,6 +1124,8 @@ final class Player: NSObject, ObservableObject {
     func pause() {
         advanceTask?.cancel()
         advanceTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
         isPlaying = false
         isBuffering = false
         endFade()
@@ -1080,15 +1137,35 @@ final class Player: NSObject, ObservableObject {
 
     func resume() {
         guard current != nil else { return }
+        Connectivity.shared.refresh()
         resumeOnlineWave()
-        if av.currentItem == nil {
-            load(index, autoplay: true, resume: pendingSeek)
+        if av.status == .failed {
+            resetAudioEngine()
+        }
+        let existingItem = av.currentItem
+        let age = itemLoadedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        let staleStream = streamed && (age > 20 * 60 || (existingItem?.isPlaybackBufferEmpty == true && age > 5 * 60))
+        if existingItem == nil || existingItem?.status == .failed || existingItem?.error != nil || staleStream {
+            let pos = progress.position > 1 ? progress.position : pendingSeek
+            load(index, autoplay: true, resume: pos)
             return
         }
         isPlaying = true
         activate()
         av.play()
         refreshNowPlaying()
+        watchdogTask?.cancel()
+        watchdogTask = Task { [weak self, weak existingItem] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self, let existingItem else { return }
+            guard self.isPlaying, self.av.currentItem === existingItem,
+                  self.av.rate == 0, self.av.timeControlStatus != .playing,
+                  !self.watchdogRetried else { return }
+            self.watchdogRetried = true
+            let pos = self.progress.position > 1 ? self.progress.position : self.pendingSeek
+            Log.shared.add("плеер: повторный запуск после долгой паузы")
+            self.load(self.index, autoplay: true, resume: pos)
+        }
     }
 
     func next() {
@@ -1148,6 +1225,10 @@ final class Player: NSObject, ObservableObject {
     func stop() {
         advanceTask?.cancel()
         advanceTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        watchdogRetried = false
+        itemLoadedAt = nil
         loadTask?.cancel()
         loadTask = nil
         preloadTask?.cancel()
@@ -1457,7 +1538,42 @@ final class Player: NSObject, ObservableObject {
     // MARK: - Система: звук, экран блокировки, наушники
 
     private func activate() {
-        try? AVAudioSession.sharedInstance().setActive(true)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default)
+        try? session.setActive(true)
+    }
+
+    private func handleDidBecomeActive() {
+        Connectivity.shared.refresh()
+        let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        if away > 10 * 60 || preloaded?.item.status == .failed {
+            preloadTask?.cancel()
+            preloadTask = nil
+            preloaded = nil
+            spare.replaceCurrentItem(with: nil)
+        }
+        if av.status == .failed || spare.status == .failed {
+            resetAudioEngine()
+            return
+        }
+        if isPlaying && av.timeControlStatus == .paused && av.rate == 0 {
+            isPlaying = false
+            isBuffering = false
+            if let item = av.currentItem, item.status == .failed || item.error != nil || (streamed && away > 10 * 60) {
+                itemObservation = nil
+                av.replaceCurrentItem(with: nil)
+                pendingSeek = progress.position
+                itemLoadedAt = nil
+            }
+            refreshNowPlaying()
+        } else if !isPlaying, let item = av.currentItem,
+                  item.status == .failed || item.error != nil || (streamed && away > 10 * 60) {
+            itemObservation = nil
+            av.replaceCurrentItem(with: nil)
+            pendingSeek = progress.position
+            itemLoadedAt = nil
+        }
     }
 
     private func observe() {
@@ -1470,11 +1586,24 @@ final class Player: NSObject, ObservableObject {
                 self.trackEnded()
             }
         }
+        center.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, let item, item === self.av.currentItem else { return }
+                self.fail(error ?? TuneError("Воспроизведение прервалось"))
+            }
+        }
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.resetAudioEngine() }
+        }
         center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
             let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) }
+            let reasonRaw = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+            let wasSuspended = ((note.userInfo?["AVAudioSessionInterruptionWasSuspendedKey"] as? Bool) == true) || reasonRaw == 1
             let shouldResume = options?.contains(.shouldResume) ?? false
-            Task { @MainActor [weak self] in self?.interruption(began: type == .began, shouldResume: shouldResume) }
+            Task { @MainActor [weak self] in self?.interruption(began: type == .began, shouldResume: shouldResume, wasSuspended: wasSuspended) }
         }
         center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
@@ -1486,7 +1615,17 @@ final class Player: NSObject, ObservableObject {
             }
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.savePosition() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.backgroundedAt = Date()
+                self.savePosition()
+                if !self.isPlaying {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            }
+        }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleDidBecomeActive() }
         }
     }
 
@@ -1516,6 +1655,7 @@ final class Player: NSObject, ObservableObject {
 
     private func statusChanged() {
         guard av.currentItem != nil else { return }
+        if av.timeControlStatus == .playing { watchdogRetried = false }
         isBuffering = isPlaying && av.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if Connectivity.shared.offline, isBuffering, streamed {
             recoverOfflineStream()
@@ -1524,8 +1664,12 @@ final class Player: NSObject, ObservableObject {
         refreshNowPlaying()
     }
 
-    private func interruption(began: Bool, shouldResume: Bool) {
+    private func interruption(began: Bool, shouldResume: Bool, wasSuspended: Bool = false) {
         if began {
+            if wasSuspended && UIApplication.shared.applicationState == .active {
+                if isPlaying { activate() }
+                return
+            }
             if isPlaying {
                 interrupted = true
                 pause()

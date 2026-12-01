@@ -412,6 +412,33 @@ final class Uncensor {
         state.catalogAudioProfile(id, catalogEnabled: Settings.catalog)
     }
 
+    func resolveWaveSeeds(_ seeds: [String]) -> ResolvedWaveSeeds {
+        state.resolveWaveSeeds(seeds, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog)
+    }
+
+    func canonicalAudioURL(for id: String) -> String? {
+        if localAudio(id) != nil { return nil }
+        return state.canonicalAudioURL(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog, autoOn: autoOn(id))
+    }
+
+    func refreshTrackMetadata(_ track: Track) -> Track {
+        guard let raw = catalogTrack(track.id), let parsed = API.parseTrack(raw) else { return track }
+        var updated = track
+        updated.title = parsed.title
+        updated.version = parsed.version
+        updated.artists = parsed.artists
+        updated.artistList = parsed.artistList
+        if let cover = parsed.cover { updated.cover = cover }
+        updated.explicit = parsed.explicit
+        updated.uncensored = parsed.uncensored
+        updated.catalog = parsed.catalog
+        if let genres = parsed.genres { updated.genres = genres }
+        if let year = parsed.year { updated.year = year }
+        if let language = parsed.language { updated.language = language }
+        if let sim = parsed.similarArtists { updated.similarArtists = sim }
+        return updated
+    }
+
     func catalogArtist(_ id: String) -> (json: JSON, trackIDs: [String], albumIDs: [String])? {
         state.catalogArtist(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog)
     }

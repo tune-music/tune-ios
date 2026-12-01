@@ -21,4 +21,10 @@ final class Connectivity: ObservableObject {
         }
         monitor.start(queue: DispatchQueue(label: "tune.connectivity"))
     }
+
+    func refresh() {
+        guard !Demo.on else { return }
+        let nowOnline = monitor.currentPath.status == .satisfied
+        if online != nowOnline { online = nowOnline }
+    }
 }
