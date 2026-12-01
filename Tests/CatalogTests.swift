@@ -24,6 +24,7 @@ struct CatalogTests {
         try testSyncHistorySectionAndMerge()
         testTimedMergeChronologicalOrder()
         testAudioAnalyzerAndProfileMoods()
+        testWaveV2ContextAndCatalogIsolation()
         testChronologicalHistoryMerge()
         print("Catalog unit checks passed")
     }
@@ -658,9 +659,110 @@ struct CatalogTests {
             return
         }
         assertCheck(heavyProf.bass > 0.50, "Expected heavy bass, got \(heavyProf.bass)")
+        assertCheck(heavyProf.vocal != nil, "Expected v2 vocal score")
+        assertCheck(heavyProf.timbre?.count == 12, "Expected 12-band v2 timbre vector, got \(heavyProf.timbre?.count ?? 0)")
 
-        let parsed = AudioProfile(json: ["energy": 0.25, "bass": 0.20, "brightness": 0.30, "tempo": 84, "pulse": 0.25, "mood": "sad"])
+        let vec = [Float](repeating: 0.288, count: 12)
+        let parsed = AudioProfile(json: [
+            "v": 2,
+            "energy": 0.25,
+            "bass": 0.20,
+            "brightness": 0.30,
+            "tempo": 84,
+            "pulse": 0.25,
+            "mood": "sad",
+            "vocal": 0.65,
+            "timbre": vec
+        ])
         assertCheck(parsed?.mood == .sad && parsed?.bass == 0.20, "AudioProfile JSON parse mismatch")
+        assertCheck(parsed?.vocal == 0.65 && parsed?.timbre?.count == 12, "AudioProfile v2 vocal/timbre JSON parse mismatch")
+        if let parsed, let sim = parsed.timbreSimilarity(to: parsed) {
+            assertCheck(sim > 0.99, "Self timbre similarity must be ~1.0, got \(sim)")
+        } else {
+            assertCheck(false, "Expected non-nil timbreSimilarity")
+        }
+        let avg = AudioProfile.average([calmProf, heavyProf])
+        assertCheck(avg?.vocal != nil && avg?.timbre?.count == 12, "AudioProfile.average must preserve vocal and 12-band timbre")
+    }
+
+    private static func testWaveV2ContextAndCatalogIsolation() {
+        let root: [String: Any] = [
+            "sources": [[
+                "tracks": [
+                    "9000000002": [
+                        "title": "Фанк",
+                        "genres": ["local-indie"],
+                        "language": "russian",
+                        "year": 2012,
+                        "similarArtists": ["5399221"],
+                        "audioProfile": [
+                            "v": 2,
+                            "energy": 0.666,
+                            "bass": 0.779,
+                            "brightness": 0.405,
+                            "tempo": 126.3,
+                            "pulse": 0.467,
+                            "mood": "active",
+                            "vocal": 0.916,
+                            "timbre": [0.3, 0.4, 0.2, 0.3, 0.1, -0.1, -0.2, -0.2, -0.1, -0.1, -0.3, -0.5]
+                        ]
+                    ],
+                    "29863097": [
+                        "title": "Black Siemens",
+                        "audioProfile": [
+                            "energy": 0.8,
+                            "bass": 0.8,
+                            "brightness": 0.5,
+                            "tempo": 130,
+                            "pulse": 0.6
+                        ]
+                    ]
+                ],
+                "tracksStorages": [[
+                    "urlTemplate": "https://cdn.example.org/%%.mp3",
+                    "trackIds": ["9000000002", "29863097"]
+                ]]
+            ]]
+        ]
+        let state = CatalogState()
+        state.setCatalog(root)
+        let waveIDs = state.catalogWaveTrackIDs(catalogEnabled: true)
+        assertCheck(waveIDs == ["9000000002"], "catalogWaveTrackIDs must include only synthetic IDs, got \(waveIDs)")
+        assertCheck(state.catalogAudioProfile("29863097", catalogEnabled: true) == nil, "Real Yandex replacement must never return catalog audioProfile")
+        let prof = state.catalogAudioProfile("9000000002", catalogEnabled: true)
+        assertCheck(prof?.timbre?.count == 12 && prof?.vocal != nil, "Synthetic track must load v2 audioProfile")
+
+        let recentTrack = Track(
+            id: "100",
+            title: "Wave",
+            version: nil,
+            artists: "Artist",
+            artistList: [ArtistRef(id: "453589", name: "Artist")],
+            durationMs: 180_000,
+            cover: nil,
+            albumId: nil,
+            albumTitle: "",
+            explicit: false,
+            hasLyrics: false,
+            unavailable: false,
+            uncensored: false,
+            genres: ["rusrock"],
+            waveBpm: 128,
+            waveEnergy: 0.70
+        )
+        let ctx = WaveContext.fromSeeds(
+            ["genre:rusrock", "settingLanguage:without-words", "epoch:twenty-tens"],
+            recentProfiles: prof.map { [$0] } ?? [],
+            recentTracks: [recentTrack],
+            repelledArtists: ["pharaoh"],
+            repelledGenres: ["rusrap"]
+        )
+        assertCheck(!ctx.blockedWave && ctx.targetLanguage == .instrumental, "without-words must map to .instrumental without blocking wave")
+        assertCheck(ctx.targetGenres.contains("rusrock"), "Expected genre:rusrock seed")
+        assertCheck(ctx.targetEpoch == 2010...2019, "Expected 2010...2019 epoch")
+        assertCheck(ctx.recentGenres["rusrock"] != nil && ctx.yandexEnergy == 0.70 && ctx.yandexBpm == 128, "Recent Yandex trackParameters mismatch")
+        assertCheck(ctx.repelledArtists.contains("pharaoh") && ctx.repelledGenres.contains("rusrap"), "Repelled state mismatch")
+        assertCheck(waveGenreFamily("local-indie") == "rock", "Expected local-indie to map to rock family")
     }
 
     private static func testChronologicalHistoryMerge() {
