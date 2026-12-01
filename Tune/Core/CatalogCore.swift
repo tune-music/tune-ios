@@ -1913,19 +1913,20 @@ final class StreamingAudioAnalyzer {
     private var frames: [FrameStat] = []
 
     init(channels: Int, sampleRate: Int) {
+        let safeRate = max(8_000, sampleRate)
         self.channels = max(1, channels)
-        self.rate = max(8_000, sampleRate)
-        self.frameSamples = max(1, self.rate / Self.framesPerSec)
-        self.alphaLp = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / Double(self.rate)))
-        self.alphaHp = Float(1.0 - exp(-2.0 * Double.pi * 2000.0 / Double(self.rate)))
-        self.alphaVHp = Float(1.0 - exp(-2.0 * Double.pi * 300.0 / Double(self.rate)))
-        self.alphaVLp = Float(1.0 - exp(-2.0 * Double.pi * 3400.0 / Double(self.rate)))
+        self.rate = safeRate
+        self.frameSamples = max(1, safeRate / Self.framesPerSec)
+        let sampleRateD = Double(safeRate)
+        self.alphaLp = Float(1.0 - exp(-2.0 * Double.pi * 180.0 / sampleRateD))
+        self.alphaHp = Float(1.0 - exp(-2.0 * Double.pi * 2000.0 / sampleRateD))
+        self.alphaVHp = Float(1.0 - exp(-2.0 * Double.pi * 300.0 / sampleRateD))
+        self.alphaVLp = Float(1.0 - exp(-2.0 * Double.pi * 3400.0 / sampleRateD))
         self.timbreHann = (0..<Self.timbreWin).map { i in
             Float(0.5 * (1.0 - cos(2.0 * Double.pi * Double(i) / Double(Self.timbreWin - 1))))
         }
-        let sampleRateD = Double(self.rate)
         self.timbreCoeffs = Self.timbreBands.map { bandHz in
-            let hz = Double(min(bandHz, Float(self.rate) * 0.47))
+            let hz = Double(min(bandHz, Float(safeRate) * 0.47))
             let k = (Double(Self.timbreWin) * hz / sampleRateD).rounded()
             return Float(2.0 * cos(2.0 * Double.pi * k / Double(Self.timbreWin)))
         }
