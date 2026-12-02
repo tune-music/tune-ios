@@ -30,6 +30,8 @@ struct SoundSettings: Equatable {
     static let speedRange: ClosedRange<Float> = 0.5...2
     static let eightDPeriodRange: ClosedRange<Float> = 2...20
     static let eightDSensitivityRange: ClosedRange<Float> = 0.1...1
+    static let hapticsIntensityRange: ClosedRange<Float> = 0.1...1
+    static let hapticsSensitivityRange: ClosedRange<Float> = 0.1...1
     // Частоты и пресеты из эквалайзера Tune Native.
     static let presets: [(name: String, gains: [Float])] = [
         ("Своя настройка", []),
@@ -71,7 +73,12 @@ struct SoundSettings: Equatable {
     var eightDDepth: Float = 0.85
     /// Чувствительность к динамике или ударам баса в авто-режимах.
     var eightDSensitivity: Float = 0.65
-    var needsAudioMix: Bool { (eqEnabled && (gains != .zero || preamp != 1)) || echo > 0 || eightDEnabled }
+    var hapticsEnabled = false
+    var hapticsMode: HapticMode = .combo
+    var hapticsIntensity: Float = 0.65
+    var hapticsSensitivity: Float = 0.65
+    var needsAudioDsp: Bool { (eqEnabled && (gains != .zero || preamp != 1)) || echo > 0 || eightDEnabled }
+    var needsAudioMix: Bool { needsAudioDsp || hapticsEnabled }
 
     mutating func selectPreset(_ index: Int) {
         guard Self.presets.indices.contains(index) else { return }
@@ -94,6 +101,13 @@ struct SoundSettings: Equatable {
             settings.eightDSmoothness = min(1, max(0, eightD[3]))
             settings.eightDDepth = min(1, max(0, eightD[4]))
             settings.eightDSensitivity = min(eightDSensitivityRange.upperBound, max(eightDSensitivityRange.lowerBound, eightD[5]))
+        }
+        if let haptics = UserDefaults.standard.array(forKey: "tuneHaptics") as? [Float],
+           haptics.count == 4, haptics.allSatisfy(\.isFinite) {
+            settings.hapticsEnabled = haptics[0] == 1
+            settings.hapticsMode = HapticMode(rawValue: Int(haptics[1].rounded())) ?? .combo
+            settings.hapticsIntensity = min(hapticsIntensityRange.upperBound, max(hapticsIntensityRange.lowerBound, haptics[2]))
+            settings.hapticsSensitivity = min(hapticsSensitivityRange.upperBound, max(hapticsSensitivityRange.lowerBound, haptics[3]))
         }
         guard saved.allSatisfy(\.isFinite), saved.count == 7 || saved.count == frequencies.count + 5 else { return settings }
         settings.speed = min(speedRange.upperBound, max(speedRange.lowerBound, saved[0]))
@@ -127,6 +141,13 @@ struct SoundSettings: Equatable {
             eightDSensitivity,
         ]
         UserDefaults.standard.set(eightD, forKey: "tune8D")
+        let haptics: [Float] = [
+            hapticsEnabled ? 1 : 0,
+            Float(hapticsMode.rawValue),
+            hapticsIntensity,
+            hapticsSensitivity,
+        ]
+        UserDefaults.standard.set(haptics, forKey: "tuneHaptics")
     }
 }
 
@@ -141,6 +162,9 @@ final class AudioEffects {
     private let profileLock = NSLock()
     private var profileTrackId: String?
     private var profileNeedsCapture = false
+    private let activeItemLock = NSLock()
+    private var activeItemID: ObjectIdentifier?
+    private let haptics = MusicHaptics()
 
     func setCurrentTrack(_ id: String?, needsProfile: Bool) {
         profileLock.lock()
@@ -166,6 +190,36 @@ final class AudioEffects {
         lock.lock()
         self.settings = settings
         lock.unlock()
+        haptics.update(enabled: settings.hapticsEnabled, mode: settings.hapticsMode, intensity: settings.hapticsIntensity)
+    }
+
+    func setActiveItem(_ item: AVPlayerItem?) {
+        activeItemLock.lock()
+        activeItemID = item.map(ObjectIdentifier.init)
+        activeItemLock.unlock()
+    }
+
+    func setPlaybackActive(_ active: Bool) {
+        haptics.setPlaying(active)
+    }
+
+    func setForeground(_ foreground: Bool) {
+        haptics.setForeground(foreground)
+    }
+
+    func flushHaptics() {
+        haptics.flush()
+    }
+
+    fileprivate func isActiveItem(_ id: ObjectIdentifier) -> Bool {
+        guard activeItemLock.try() else { return false }
+        let matches = activeItemID == id
+        activeItemLock.unlock()
+        return matches
+    }
+
+    fileprivate func publishHaptics(_ frame: HapticFrame) {
+        haptics.publishFromAudioThread(frame)
     }
 
     private func snapshot() -> SoundSettings? {
@@ -195,7 +249,7 @@ final class AudioEffects {
     @MainActor
     func install(on item: AVPlayerItem) async -> Bool {
         guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else { return false }
-        let state = Unmanaged.passRetained(Renderer(effects: self))
+        let state = Unmanaged.passRetained(Renderer(effects: self, itemID: ObjectIdentifier(item)))
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
             clientInfo: state.toOpaque(),
@@ -426,12 +480,14 @@ final class AudioEffects {
         }
 
         private let effects: AudioEffects
+        private let itemID: ObjectIdentifier
         private var current = SoundSettings()
         private var rate: Float = 0
         private var formatSupported = false
         private var channels: [Channel] = []
         private var halls: [HallReverb] = []
         private var spatial: Spatial8D?
+        private var hapticAnalyzer: HapticBeatAnalyzer?
         private var mono: [Float] = []
         private var headroom: Float = 1
         private var activeBands: UInt16 = 0
@@ -446,7 +502,10 @@ final class AudioEffects {
         private var a1 = SIMD16<Float>.zero
         private var a2 = SIMD16<Float>.zero
 
-        init(effects: AudioEffects) { self.effects = effects }
+        init(effects: AudioEffects, itemID: ObjectIdentifier) {
+            self.effects = effects
+            self.itemID = itemID
+        }
 
         func prepare(_ format: AudioStreamBasicDescription, maxFrames: Int) {
             rate = Float(format.mSampleRate)
@@ -457,6 +516,7 @@ final class AudioEffects {
             channels = Array(repeating: Channel(), count: Int(format.mChannelsPerFrame))
             halls = channels.indices.map { HallReverb(rate: rate, channel: $0) }
             spatial = Spatial8D(rate: rate)
+            hapticAnalyzer = HapticBeatAnalyzer(rate: rate)
             mono = Array(repeating: 0, count: max(0, maxFrames))
             meterBassLP = 0
             meterBassAlpha = min(0.5, 2 * Float.pi * 140 / max(8_000, rate))
@@ -510,6 +570,7 @@ final class AudioEffects {
                 for channel in channels.indices { channels[channel] = Channel() }
                 for index in halls.indices { halls[index].reset() }
                 spatial?.reset()
+                hapticAnalyzer?.reset()
                 meterBassLP = 0
             }
             if let settings = effects.snapshot(), settings != current {
@@ -522,57 +583,66 @@ final class AudioEffects {
                 if !settings.eightDEnabled, current.eightDEnabled {
                     spatial?.reset()
                 }
+                if !settings.hapticsEnabled, current.hapticsEnabled {
+                    hapticAnalyzer?.reset()
+                }
                 configure(settings)
             }
             analyzeMeter(list, frames: frames)
             analyzeProfile(list, frames: frames)
-            guard current.needsAudioMix else { return }
-            let buffers = UnsafeMutableAudioBufferListPointer(list)
-            let eightD = current.eightDEnabled && channels.count >= 2
-            // При включённом 8D добавляем лёгкий пространственный объём зала, если пользователь не задал свой реверб выше.
-            let effectiveEcho = current.eightDEnabled ? max(current.echo, 0.16 * current.eightDDepth) : current.echo
-            let reverb = effectiveEcho > 0 && frames <= mono.count
-            if reverb {
-                for frame in 0..<frames { mono[frame] = 0 }
-            }
-            var offset = 0
-            for buffer in buffers {
-                let count = Int(buffer.mNumberChannels)
-                defer { offset += count }
-                guard count > 0, offset + count <= channels.count,
-                      let raw = buffer.mData else { continue }
-                let samples = raw.assumingMemoryBound(to: Float.self)
-                let available = min(frames, Int(buffer.mDataByteSize) / (count * MemoryLayout<Float>.stride))
-                for index in 0..<count {
-                    let channelIndex = offset + index
-                    var channel = channels[channelIndex]
-                    for frame in 0..<available {
-                        let sampleIndex = frame * count + index
-                        var value = samples[sampleIndex]
-                        var bands = activeBands
-                        while bands != 0 {
-                            let band = bands.trailingZeroBitCount
-                            bands &= bands - 1
-                            let output = b0[band] * value + channel.z1[band]
-                            channel.z1[band] = b1[band] * value - a1[band] * output + channel.z2[band]
-                            channel.z2[band] = b2[band] * value - a2[band] * output
-                            value = output
-                        }
-                        value *= headroom
-                        if reverb {
-                            mono[frame] += value
-                            samples[sampleIndex] = value
-                        } else if eightD {
-                            samples[sampleIndex] = value
-                        } else {
-                            samples[sampleIndex] = min(1, max(-1, value))
-                        }
-                    }
-                    channels[channelIndex] = channel
+            if current.needsAudioDsp {
+                let buffers = UnsafeMutableAudioBufferListPointer(list)
+                let eightD = current.eightDEnabled && channels.count >= 2
+                // При включённом 8D добавляем лёгкий пространственный объём зала, если пользователь не задал свой реверб выше.
+                let effectiveEcho = current.eightDEnabled ? max(current.echo, 0.16 * current.eightDDepth) : current.echo
+                let reverb = effectiveEcho > 0 && frames <= mono.count
+                if reverb {
+                    for frame in 0..<frames { mono[frame] = 0 }
                 }
+                var offset = 0
+                for buffer in buffers {
+                    let count = Int(buffer.mNumberChannels)
+                    defer { offset += count }
+                    guard count > 0, offset + count <= channels.count,
+                          let raw = buffer.mData else { continue }
+                    let samples = raw.assumingMemoryBound(to: Float.self)
+                    let available = min(frames, Int(buffer.mDataByteSize) / (count * MemoryLayout<Float>.stride))
+                    for index in 0..<count {
+                        let channelIndex = offset + index
+                        var channel = channels[channelIndex]
+                        for frame in 0..<available {
+                            let sampleIndex = frame * count + index
+                            var value = samples[sampleIndex]
+                            var bands = activeBands
+                            while bands != 0 {
+                                let band = bands.trailingZeroBitCount
+                                bands &= bands - 1
+                                let output = b0[band] * value + channel.z1[band]
+                                channel.z1[band] = b1[band] * value - a1[band] * output + channel.z2[band]
+                                channel.z2[band] = b2[band] * value - a2[band] * output
+                                value = output
+                            }
+                            value *= headroom
+                            if reverb {
+                                mono[frame] += value
+                                samples[sampleIndex] = value
+                            } else if eightD {
+                                samples[sampleIndex] = value
+                            } else {
+                                samples[sampleIndex] = min(1, max(-1, value))
+                            }
+                        }
+                        channels[channelIndex] = channel
+                    }
+                }
+                if eightD { applySpatial8D(buffers, frames: frames, clamping: !reverb) }
+                if reverb { mixHall(buffers, frames: frames, echo: effectiveEcho) }
             }
-            if eightD { applySpatial8D(buffers, frames: frames, clamping: !reverb) }
-            if reverb { mixHall(buffers, frames: frames, echo: effectiveEcho) }
+            if current.hapticsEnabled, effects.isActiveItem(itemID), var analyzer = hapticAnalyzer {
+                let frame = analyzer.analyze(list, frames: frames, mode: current.hapticsMode, sensitivity: current.hapticsSensitivity)
+                hapticAnalyzer = analyzer
+                effects.publishHaptics(frame)
+            }
         }
 
         private func applySpatial8D(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int, clamping: Bool) {

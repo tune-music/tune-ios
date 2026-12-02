@@ -686,8 +686,10 @@ final class Player: NSObject, ObservableObject {
             Task { @MainActor [weak self] in self?.itemChanged(item) }
         }
         if av.currentItem !== item {
+            audioEffects.setActiveItem(item)
             av.replaceCurrentItem(with: item)
         } else {
+            audioEffects.setActiveItem(item)
             // Заготовленный трек мог сломаться ещё в запасном проигрывателе, до начала наблюдения.
             itemChanged(item)
         }
@@ -1093,6 +1095,8 @@ final class Player: NSObject, ObservableObject {
         itemLoadedAt = nil
         isPlaying = false
         isBuffering = false
+        audioEffects.setPlaybackActive(false)
+        audioEffects.setActiveItem(nil)
         pendingSeek = progress.position
         refreshNowPlaying()
         Log.shared.add("плеер: сброс аудиосессии и пересоздание AVPlayer")
@@ -1131,6 +1135,7 @@ final class Player: NSObject, ObservableObject {
         watchdogTask = nil
         isPlaying = false
         isBuffering = false
+        audioEffects.setPlaybackActive(false)
         endFade()
         av.pause()
         listen?.pause = true
@@ -1207,6 +1212,7 @@ final class Player: NSObject, ObservableObject {
 
     func seek(to seconds: Double) {
         progress.position = seconds
+        audioEffects.flushHaptics()
         listen?.seek = true
         guard av.currentItem != nil else {
             pendingSeek = seconds
@@ -1262,6 +1268,8 @@ final class Player: NSObject, ObservableObject {
         preloaded = nil
         isPlaying = false
         isBuffering = false
+        audioEffects.setPlaybackActive(false)
+        audioEffects.setActiveItem(nil)
         contextName = ""
         mark("", nil, "")
         refreshNowPlaying()
@@ -1504,6 +1512,7 @@ final class Player: NSObject, ObservableObject {
         crossOut = nil
         isPlaying = false
         isBuffering = false
+        audioEffects.setPlaybackActive(false)
         av.pause()
         av.seek(to: .zero)
         progress.position = 0
@@ -1547,6 +1556,7 @@ final class Player: NSObject, ObservableObject {
     }
 
     private func handleDidBecomeActive() {
+        audioEffects.setForeground(true)
         Connectivity.shared.refresh()
         let away = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
@@ -1620,6 +1630,7 @@ final class Player: NSObject, ObservableObject {
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.audioEffects.setForeground(false)
                 self.backgroundedAt = Date()
                 self.savePosition()
                 if !self.isPlaying {
@@ -1659,6 +1670,7 @@ final class Player: NSObject, ObservableObject {
     private func statusChanged() {
         guard av.currentItem != nil else { return }
         if av.timeControlStatus == .playing { watchdogRetried = false }
+        audioEffects.setPlaybackActive(isPlaying && av.timeControlStatus == .playing)
         isBuffering = isPlaying && av.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if Connectivity.shared.offline, isBuffering, streamed {
             recoverOfflineStream()
