@@ -36,6 +36,23 @@ struct SoundSheet: View {
                     }
                 }
                 Section {
+                    Toggle("Вибрация в ритм", isOn: Binding(get: { MusicHaptics.isSupported && player.sound.hapticsEnabled }, set: { enabled in
+                        var setting = player.sound
+                        setting.hapticsEnabled = enabled
+                        player.updateSound(setting)
+                    }))
+                    .disabled(!MusicHaptics.isSupported)
+                    if MusicHaptics.isSupported && player.sound.hapticsEnabled {
+                        hapticsControls
+                    }
+                } footer: {
+                    if !MusicHaptics.isSupported {
+                        Text("На этом устройстве вибрация не поддерживается.")
+                    } else if player.sound.hapticsEnabled {
+                        Text("\(player.sound.hapticsMode.description) Работает при открытом приложении.")
+                    }
+                }
+                Section {
                     Toggle("Эквалайзер", isOn: Binding(get: { player.sound.eqEnabled }, set: { enabled in
                         var setting = player.sound
                         setting.eqEnabled = enabled
@@ -79,7 +96,7 @@ struct SoundSheet: View {
                         )
                     }
                 } footer: {
-                    Text("Для эквалайзера, реверба и 8D звука трек сначала загружается в кэш. На скачанных треках эффекты доступны без сети.")
+                    Text("Для эквалайзера, реверба, 8D звука и вибрации трек сначала загружается в кэш. На скачанных треках эффекты доступны без сети.")
                 }
                 if player.sound != SoundSettings() {
                     Button("Сбросить настройки звука") { player.updateSound(SoundSettings()) }
@@ -250,6 +267,53 @@ struct SoundSheet: View {
                 }
             )
         }
+    }
+
+    @ViewBuilder
+    private var hapticsControls: some View {
+        Picker("Режим", selection: Binding(get: { player.sound.hapticsMode }, set: { mode in
+            var setting = player.sound
+            setting.hapticsMode = mode
+            player.updateSound(setting)
+        })) {
+            ForEach(HapticMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        SoundSliderRow(
+            title: "Сила",
+            range: SoundSettings.hapticsIntensityRange,
+            quantize: { ($0 * 100).rounded() / 100 },
+            format: { "\(Int(($0 * 100).rounded()))%" },
+            externalValue: player.sound.hapticsIntensity,
+            liveUpdate: { value in
+                var setting = player.sound
+                setting.hapticsIntensity = value
+                player.previewSound(setting)
+            },
+            commit: { value in
+                var setting = player.sound
+                setting.hapticsIntensity = value
+                player.updateSound(setting)
+            }
+        )
+        SoundSliderRow(
+            title: "Отклик",
+            range: SoundSettings.hapticsSensitivityRange,
+            quantize: { ($0 * 100).rounded() / 100 },
+            format: { "\(Int(($0 * 100).rounded()))%" },
+            externalValue: player.sound.hapticsSensitivity,
+            liveUpdate: { value in
+                var setting = player.sound
+                setting.hapticsSensitivity = value
+                player.previewSound(setting)
+            },
+            commit: { value in
+                var setting = player.sound
+                setting.hapticsSensitivity = value
+                player.updateSound(setting)
+            }
+        )
     }
 
     private var presets: some View {
