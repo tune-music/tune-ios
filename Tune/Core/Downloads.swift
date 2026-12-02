@@ -263,6 +263,41 @@ final class Downloads: ObservableObject {
         savePending()
     }
 
+    func reconcileCatalogLifecycle(activeTracks: Set<String>, redirects: [String: String]) {
+        guard !Demo.on, !entries.isEmpty else { return }
+        let existingIDs = Set(entries.map(\.track.id))
+        var toRemove: [String] = []
+        var toDownload: [String] = []
+        for entry in entries {
+            let id = entry.track.id
+            if Uncensor.shared.localAudio(id) != nil { continue }
+            if let newID = redirects[id] {
+                toRemove.append(id)
+                if !existingIDs.contains(newID), !toDownload.contains(newID) {
+                    toDownload.append(newID)
+                }
+            } else if TuneCatalogID.isSyntheticTrack(id), !activeTracks.contains(id) {
+                toRemove.append(id)
+            }
+        }
+        guard !toRemove.isEmpty else { return }
+        for id in toRemove {
+            removeUncensoredStreamCache(for: id)
+            queue.removeAll { $0.id == id }
+            replaceIDs.remove(id)
+            active[id] = nil
+            remove(id)
+        }
+        savePending()
+        if !toDownload.isEmpty, !Connectivity.shared.offline, !Settings.offlineMode {
+            Task { @MainActor in
+                if let resolved = try? await API.shared.tracks(ids: toDownload), !resolved.isEmpty {
+                    Downloads.shared.download(resolved)
+                }
+            }
+        }
+    }
+
     func syncReplacements() {
         guard !Demo.on, !entries.isEmpty else { return }
         var metaChanged = false

@@ -28,6 +28,7 @@ struct CatalogTests {
         testSyntheticWaveSeedResolution()
         testChronologicalHistoryMerge()
         testAudioRevAndCacheTagDetection()
+        testCatalogLifecycleRedirectsAndPruning()
         print("Catalog unit checks passed")
     }
 
@@ -993,5 +994,55 @@ struct CatalogTests {
         assertCheck(state.canonicalAudioDurationMs("9000000048", uncensorEnabled: true, catalogEnabled: true) == 90_419, "Updated audioDurationMs must be parsed")
         let tagV2 = state.audioCacheTag("9000000048", uncensorEnabled: true, catalogEnabled: true)
         assertCheck(tagV1 != tagV2, "audioCacheTag must change when rev or duration changes under the same URL")
+    }
+
+    private static func testCatalogLifecycleRedirectsAndPruning() {
+        let root: [String: Any] = [
+            "trackRedirects": [
+                "9000000051": "29863102",
+                "9000000050": "29863097",
+                "9000000099": "9000000100"
+            ],
+            "sources": [[
+                "tracks": ["9000000050": ["title": "Крипипасты"]],
+                "albums": ["900000007": ["title": "Альбом", "volumes": [["9000000050"]]]],
+                "artists": ["90000001": ["name": "Исполнитель"]],
+                "playlists": ["9000001": ["title": "Плейлист", "tracks": ["9000000050"]]],
+                "tracksStorages": [[
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "tracks": ["9000000050": ["url": "9000000050", "durationMs": 136_803]]
+                ]]
+            ]]
+        ]
+        let parsed = CatalogIndex.parseSingle(root)
+        assertCheck(parsed.trackRedirects == ["9000000051": "29863102"], "Unexpected trackRedirects: \(parsed.trackRedirects)")
+
+        var lib = CatalogLibrary()
+        lib.setTrackLiked("9000000051", true, now: 1_750_000_000)
+        lib.setTrackLiked("9000000050", true, now: 1_750_000_000)
+        lib.setTrackLiked("9000000099", true, now: 1_750_000_000)
+        lib.setAlbumLiked("900000999", true, now: 1_750_000_000)
+        lib.setArtistLiked("90000099", true, now: 1_750_000_000)
+        lib.setPlaylistLiked("9000999", true, now: 1_750_000_000)
+        lib.addPlaylistTracks(["9000000051", "9000000099", "9000000050"], to: "u:3", now: 1_750_000_000)
+        lib.setPin("track:9000000099", pinned: true, now: 1_750_000_000)
+        lib.recordHistory("9000000099", now: 1_750_000_000)
+
+        let res = lib.reconcileWithCatalog(
+            activeTracks: Set(parsed.tracks.keys).union(parsed.files.keys),
+            activeAlbums: Set(parsed.albums.keys),
+            activeArtists: Set(parsed.artists.keys),
+            activePlaylists: Set(parsed.playlists.keys),
+            redirects: parsed.trackRedirects,
+            now: 1_750_000_100
+        )
+        assertCheck(res.changed, "reconcileWithCatalog must report changes")
+        assertCheck(res.redirectedYandexLikes == ["29863102"], "Expected Yandex redirect like")
+        assertCheck(res.redirectedYandexPlaylistTracks["u:3"] == ["29863102"], "Expected Yandex playlist track redirect")
+        assertCheck(lib.likedTracks == ["9000000050"], "Only active synthetic track should remain liked")
+        assertCheck(lib.likedTracksMeta["9000000051"]?.active == false, "Tombstone required for redirected track")
+        assertCheck(lib.likedTracksMeta["9000000099"]?.active == false, "Tombstone required for deleted track")
+        assertCheck(lib.likedAlbums.isEmpty && lib.likedArtists.isEmpty && lib.likedPlaylists.isEmpty && lib.pins.isEmpty && lib.history.isEmpty, "Dead synthetic items must be pruned")
+        assertCheck(lib.playlistTracks["u:3"] == ["9000000050"], "Playlist should only keep active track")
     }
 }

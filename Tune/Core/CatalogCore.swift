@@ -5,6 +5,7 @@ struct CatalogList {
     var files: [String: String] = [:]
     var audioRevs: [String: String] = [:]
     var audioDurations: [String: Int] = [:]
+    var trackRedirects: [String: String] = [:]
     var tracks: [String: [String: Any]] = [:]
     var albums: [String: [String: Any]] = [:]
     var artists: [String: [String: Any]] = [:]
@@ -58,6 +59,12 @@ enum CatalogIndex {
     }
 
     static func parseMetadata(from root: [String: Any], into list: inout CatalogList) {
+        if let redirects = root["trackRedirects"] as? [String: Any] {
+            for (oldID, rawTarget) in redirects {
+                guard isID(oldID), let newID = JSON(rawTarget).idText, isID(newID), oldID != newID, list.trackRedirects[oldID] == nil else { continue }
+                list.trackRedirects[oldID] = newID
+            }
+        }
         for case let source as [String: Any] in (root["sources"] as? [Any]) ?? [] {
             for (id, value) in (source["tracks"] as? [String: Any]) ?? [:] {
                 if isID(id), let fields = value as? [String: Any], list.tracks[id] == nil {
@@ -184,6 +191,10 @@ enum CatalogIndex {
                 if !entry.tracks.contains(id) { entry.tracks.append(id) }
                 list.byArtist[artist] = entry
             }
+        }
+        list.trackRedirects = list.trackRedirects.filter { oldID, newID in
+            guard list.tracks[oldID] == nil, list.files[oldID] == nil else { return false }
+            return !TuneCatalogID.isSyntheticTrack(newID) || list.tracks[newID] != nil || list.files[newID] != nil
         }
     }
 
@@ -1926,6 +1937,178 @@ final class CatalogLibraryStore {
 
     func clearPlaylist(owner: String, kind: String) {
         mutate { $0.clearPlaylist("\(owner):\(kind)") }
+    }
+}
+
+struct CatalogReconcileResult {
+    var changed = false
+    var redirectedYandexLikes: [String] = []
+    var redirectedYandexDislikes: [String] = []
+    var redirectedYandexPlaylistTracks: [String: [String]] = [:]
+    var redirectedTracks: [String: String] = [:]
+}
+
+extension CatalogLibrary {
+    mutating func reconcileWithCatalog(
+        activeTracks: Set<String>,
+        activeAlbums: Set<String>,
+        activeArtists: Set<String>,
+        activePlaylists: Set<String>,
+        redirects: [String: String],
+        now: Int64? = nil
+    ) -> CatalogReconcileResult {
+        let ts = now ?? TuneSyncCodec.nowSeconds()
+        var result = CatalogReconcileResult()
+
+        for id in likedTracks {
+            if let newID = redirects[id] {
+                setTrackLiked(id, false, now: ts)
+                if TuneCatalogID.isSyntheticTrack(newID) {
+                    if !likedTracks.contains(newID) { setTrackLiked(newID, true, now: ts) }
+                } else if !result.redirectedYandexLikes.contains(newID) {
+                    result.redirectedYandexLikes.append(newID)
+                }
+                result.redirectedTracks[id] = newID
+                result.changed = true
+            } else if TuneCatalogID.isSyntheticTrack(id), !activeTracks.contains(id) {
+                setTrackLiked(id, false, now: ts)
+                result.changed = true
+            }
+        }
+
+        for id in dislikedTracks {
+            if let newID = redirects[id] {
+                setTrackDisliked(id, false, now: ts)
+                if TuneCatalogID.isSyntheticTrack(newID) {
+                    if !dislikedTracks.contains(newID) { setTrackDisliked(newID, true, now: ts) }
+                } else if !result.redirectedYandexDislikes.contains(newID) {
+                    result.redirectedYandexDislikes.append(newID)
+                }
+                result.redirectedTracks[id] = newID
+                result.changed = true
+            } else if TuneCatalogID.isSyntheticTrack(id), !activeTracks.contains(id) {
+                setTrackDisliked(id, false, now: ts)
+                result.changed = true
+            }
+        }
+
+        for key in Array(playlistTracks.keys) {
+            for id in (playlistTracks[key] ?? []) {
+                if let newID = redirects[id] {
+                    _ = removePlaylistTrack(id, from: key, now: ts)
+                    if TuneCatalogID.isSyntheticTrack(newID) {
+                        addPlaylistTracks([newID], to: key, atEnd: false, now: ts)
+                    } else {
+                        var arr = result.redirectedYandexPlaylistTracks[key] ?? []
+                        if !arr.contains(newID) { arr.append(newID) }
+                        result.redirectedYandexPlaylistTracks[key] = arr
+                    }
+                    result.redirectedTracks[id] = newID
+                    result.changed = true
+                } else if TuneCatalogID.isSyntheticTrack(id), !activeTracks.contains(id) {
+                    _ = removePlaylistTrack(id, from: key, now: ts)
+                    result.changed = true
+                }
+            }
+        }
+
+        for id in likedAlbums where TuneCatalogID.isSyntheticAlbum(id) && !activeAlbums.contains(id) {
+            setAlbumLiked(id, false, now: ts)
+            result.changed = true
+        }
+        for id in likedArtists where TuneCatalogID.isSyntheticArtist(id) && !activeArtists.contains(id) {
+            setArtistLiked(id, false, now: ts)
+            result.changed = true
+        }
+        for id in dislikedArtists where TuneCatalogID.isSyntheticArtist(id) && !activeArtists.contains(id) {
+            setArtistDisliked(id, false, now: ts)
+            result.changed = true
+        }
+        for id in likedPlaylists where !activePlaylists.contains(id) {
+            setPlaylistLiked(id, false, now: ts)
+            result.changed = true
+        }
+
+        for key in pins {
+            guard let sep = key.firstIndex(of: ":") else { continue }
+            let kind = String(key[..<sep]).lowercased()
+            let targetID = String(key.split(separator: ":").last ?? "")
+            guard !targetID.isEmpty else { continue }
+            switch kind {
+            case "track":
+                if let newID = redirects[targetID] {
+                    setPin(key, pinned: false, now: ts)
+                    if TuneCatalogID.isSyntheticTrack(newID), activeTracks.contains(newID) {
+                        setPin("track:\(newID)", pinned: true, now: ts)
+                    }
+                    result.changed = true
+                } else if TuneCatalogID.isSyntheticTrack(targetID), !activeTracks.contains(targetID) {
+                    setPin(key, pinned: false, now: ts)
+                    result.changed = true
+                }
+            case "album":
+                if TuneCatalogID.isSyntheticAlbum(targetID), !activeAlbums.contains(targetID) {
+                    setPin(key, pinned: false, now: ts)
+                    result.changed = true
+                }
+            case "artist":
+                if TuneCatalogID.isSyntheticArtist(targetID), !activeArtists.contains(targetID) {
+                    setPin(key, pinned: false, now: ts)
+                    result.changed = true
+                }
+            case "playlist":
+                let isCatalogPin = key.hasPrefix("playlist:\(TuneCatalogID.owner):") || TuneCatalogID.isSyntheticPlaylist(targetID)
+                if isCatalogPin, !activePlaylists.contains(targetID) {
+                    setPin(key, pinned: false, now: ts)
+                    result.changed = true
+                }
+            default:
+                break
+            }
+        }
+
+        for (id, histTs) in Array(history) {
+            if let newID = redirects[id] {
+                history.removeValue(forKey: id)
+                if TuneCatalogID.isSyntheticTrack(newID) {
+                    history[newID] = max(history[newID] ?? 0, histTs)
+                }
+                result.changed = true
+            } else if TuneCatalogID.isSyntheticTrack(id), !activeTracks.contains(id) {
+                history.removeValue(forKey: id)
+                result.changed = true
+            }
+        }
+
+        return result
+    }
+}
+
+extension CatalogLibraryStore {
+    @discardableResult
+    func reconcileWithCatalog(
+        activeTracks: Set<String>,
+        activeAlbums: Set<String>,
+        activeArtists: Set<String>,
+        activePlaylists: Set<String>,
+        redirects: [String: String]
+    ) -> CatalogReconcileResult {
+        lock.lock()
+        let result = library.reconcileWithCatalog(
+            activeTracks: activeTracks,
+            activeAlbums: activeAlbums,
+            activeArtists: activeArtists,
+            activePlaylists: activePlaylists,
+            redirects: redirects
+        )
+        let activeUID = result.changed ? uid : nil
+        let snapshot = result.changed ? library : nil
+        lock.unlock()
+        if let activeUID, !activeUID.isEmpty, let snapshot {
+            Storage.save(snapshot, Self.fileName(for: activeUID))
+            onMutation?(activeUID)
+        }
+        return result
     }
 }
 

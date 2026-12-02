@@ -26,6 +26,7 @@ final class Uncensor {
     private var catalogMirror = UserDefaults.standard.integer(forKey: "catalogMirror")
     private var loadingFck = false
     private var loadingCatalog = false
+    private var catalogNetworkLoaded = false
     private var started = false
     private var lastCatalogFetch: Date?
     private let fckCache = Storage.support.appendingPathComponent("uncensor.json")
@@ -41,6 +42,18 @@ final class Uncensor {
     var version: UInt64 { state.version }
     var hasFckData: Bool { state.hasFckData }
     var hasCatalogData: Bool { state.hasCatalogData }
+    var isCatalogNetworkLoaded: Bool {
+        lock.lock()
+        let loaded = catalogNetworkLoaded
+        lock.unlock()
+        return loaded && Settings.catalog && state.hasCatalogData
+    }
+
+    func activeCatalogSnapshot() -> CatalogList? {
+        guard isCatalogNetworkLoaded, let cat = state.catalogOnly(catalogEnabled: Settings.catalog),
+              !cat.tracks.isEmpty, !cat.files.isEmpty else { return nil }
+        return cat
+    }
 
     private var current: CatalogList? {
         state.current(uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog)
@@ -150,12 +163,16 @@ final class Uncensor {
         let previous = try? Data(contentsOf: catalogCache)
         try? data.write(to: catalogCache, options: .atomic)
         lock.lock()
+        let wasNetworkLoaded = catalogNetworkLoaded
         catalogMirror = index
         lastCatalogFetch = Date()
+        catalogNetworkLoaded = true
         lock.unlock()
         UserDefaults.standard.set(index, forKey: "catalogMirror")
         if previous != data || !state.hasCatalogData {
             state.setCatalog(root)
+            await invalidateAndNotify()
+        } else if !wasNetworkLoaded {
             await invalidateAndNotify()
         }
         return true

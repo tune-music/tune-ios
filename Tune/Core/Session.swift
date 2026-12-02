@@ -117,9 +117,46 @@ final class Session: ObservableObject {
     }
 
     private func catalogChanged() {
-        reconcileCatalogVisibility()
-        if token != nil, !Demo.on, !Connectivity.shared.offline, !Settings.offlineMode {
-            Task { await refresh() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let cat = Uncensor.shared.activeCatalogSnapshot() {
+                let activeTracks = Set(cat.tracks.keys).union(cat.files.keys)
+                let res = CatalogLibraryStore.shared.reconcileWithCatalog(
+                    activeTracks: activeTracks,
+                    activeAlbums: Set(cat.albums.keys),
+                    activeArtists: Set(cat.artists.keys),
+                    activePlaylists: Set(cat.playlists.keys),
+                    redirects: cat.trackRedirects
+                )
+                if !Demo.on, !Connectivity.shared.offline, !Settings.offlineMode, let uid = self.profile?.uid, self.token != nil {
+                    for newID in res.redirectedYandexLikes {
+                        if let _ = try? await API.shared.setLiked(uid: uid, track: newID, liked: true) {
+                            if !self.likedSet.contains(newID) {
+                                self.likedIds.insert(newID, at: 0)
+                                self.likedSet.insert(newID)
+                                self.likesRevision += 1
+                            }
+                        }
+                    }
+                    for newID in res.redirectedYandexDislikes {
+                        if let _ = try? await API.shared.setDisliked(uid: uid, track: newID, disliked: true) {
+                            self.disliked.insert(newID)
+                        }
+                    }
+                    for (key, newIDs) in res.redirectedYandexPlaylistTracks {
+                        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+                        guard parts.count == 2 else { continue }
+                        if let resolved = try? await API.shared.tracks(ids: newIDs), !resolved.isEmpty {
+                            try? await API.shared.addToPlaylist(uid: parts[0], kind: parts[1], tracks: resolved)
+                        }
+                    }
+                }
+                Downloads.shared.reconcileCatalogLifecycle(activeTracks: activeTracks, redirects: cat.trackRedirects)
+            }
+            self.reconcileCatalogVisibility()
+            if self.token != nil, !Demo.on, !Connectivity.shared.offline, !Settings.offlineMode {
+                await self.refresh()
+            }
         }
     }
 
@@ -349,6 +386,9 @@ final class Session: ObservableObject {
     /// Профиль, лайки и плейлисты с сервера. Без сети остаётся то, что было.
     func refresh(interactive: Bool = false) async {
         guard token != nil, !Task.isCancelled else { return }
+        if interactive {
+            _ = await Uncensor.shared.refreshCatalog()
+        }
         if let task = refreshTask {
             if !interactive { await task.value }
             return
