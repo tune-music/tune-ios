@@ -108,14 +108,13 @@ final class Uncensor {
             return false
         }
         loadingFck = true
-        let first = fckMirror
         lock.unlock()
         defer {
             lock.lock()
             loadingFck = false
             lock.unlock()
         }
-        guard let (data, root, index) = await fetchList(mirrors: Self.mirrors, first: first, bustCache: false) else {
+        guard let (data, root, index) = await fetchList(mirrors: Self.mirrors, first: 0, bustCache: false) else {
             return false
         }
         let previous = try? Data(contentsOf: fckCache)
@@ -139,14 +138,13 @@ final class Uncensor {
             return false
         }
         loadingCatalog = true
-        let first = catalogMirror
         lock.unlock()
         defer {
             lock.lock()
             loadingCatalog = false
             lock.unlock()
         }
-        guard let (data, root, index) = await fetchList(mirrors: Self.catalogMirrors, first: first, bustCache: true) else {
+        guard let (data, root, index) = await fetchList(mirrors: Self.catalogMirrors, first: 0, bustCache: true) else {
             return false
         }
         let previous = try? Data(contentsOf: catalogCache)
@@ -207,6 +205,7 @@ final class Uncensor {
             request.cachePolicy = bustCache ? .reloadIgnoringLocalCacheData : .reloadRevalidatingCacheData
             if bustCache {
                 request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                request.setValue("no-cache", forHTTPHeaderField: "Pragma")
             }
             guard let (data, response) = try? await http.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
