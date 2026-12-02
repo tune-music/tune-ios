@@ -687,9 +687,11 @@ final class Player: NSObject, ObservableObject {
         }
         if av.currentItem !== item {
             audioEffects.setActiveItem(item)
+            audioEffects.setActiveTimebase(item.timebase)
             av.replaceCurrentItem(with: item)
         } else {
             audioEffects.setActiveItem(item)
+            audioEffects.setActiveTimebase(item.timebase)
             // Заготовленный трек мог сломаться ещё в запасном проигрывателе, до начала наблюдения.
             itemChanged(item)
         }
@@ -768,6 +770,7 @@ final class Player: NSObject, ObservableObject {
             fail(item.error ?? TuneError("Не удалось сыграть трек"))
         case .readyToPlay:
             failures = 0
+            audioEffects.setActiveTimebase(item.timebase)
             let length = item.duration.seconds
             if length.isFinite, length > 0 {
                 progress.duration = length
@@ -1097,6 +1100,7 @@ final class Player: NSObject, ObservableObject {
         isBuffering = false
         audioEffects.setPlaybackActive(false)
         audioEffects.setActiveItem(nil)
+        audioEffects.setActiveTimebase(nil)
         pendingSeek = progress.position
         refreshNowPlaying()
         Log.shared.add("плеер: сброс аудиосессии и пересоздание AVPlayer")
@@ -1270,6 +1274,7 @@ final class Player: NSObject, ObservableObject {
         isBuffering = false
         audioEffects.setPlaybackActive(false)
         audioEffects.setActiveItem(nil)
+        audioEffects.setActiveTimebase(nil)
         contextName = ""
         mark("", nil, "")
         refreshNowPlaying()
@@ -1669,7 +1674,10 @@ final class Player: NSObject, ObservableObject {
 
     private func statusChanged() {
         guard av.currentItem != nil else { return }
-        if av.timeControlStatus == .playing { watchdogRetried = false }
+        if av.timeControlStatus == .playing {
+            watchdogRetried = false
+            audioEffects.setActiveTimebase(av.currentItem?.timebase)
+        }
         audioEffects.setPlaybackActive(isPlaying && av.timeControlStatus == .playing)
         isBuffering = isPlaying && av.timeControlStatus == .waitingToPlayAtSpecifiedRate
         if Connectivity.shared.offline, isBuffering, streamed {
