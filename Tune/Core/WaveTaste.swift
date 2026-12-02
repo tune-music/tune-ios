@@ -103,7 +103,7 @@ final class AudioProfileStore {
         if let dl = downloadedURL {
             return await analyzeAsset(url: dl)
         }
-        if let cachedUncensored = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(track.id), in: Storage.stream) {
+        if let cachedUncensored = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)), in: Storage.stream) {
             return await analyzeAsset(url: cachedUncensored)
         }
         if let cachedStream = TrackFiles.existing(id: track.id, in: Storage.stream) {
@@ -115,7 +115,7 @@ final class AudioProfileStore {
         if !source.needsFile, let url = source.urls.first {
             return await analyzeAsset(url: url, mime: source.mime)
         }
-        let cacheID = source.version == .uncensored ? source.version.cacheID(track.id) : track.id
+        let cacheID = source.version == .uncensored ? source.version.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)) : track.id
         if let downloaded = try? await TrackFiles.download(id: cacheID, from: source, to: Storage.stream) {
             return await analyzeAsset(url: downloaded)
         }

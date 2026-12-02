@@ -1086,7 +1086,7 @@ final class API {
         var urls: [URL] = []
         if let url = Uncensor.shared.localAudio(trackID) { urls.append(url) }
         if let url = await Downloads.shared.fileURL(for: trackID) { urls.append(url) }
-        if let url = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(trackID), in: Storage.stream) {
+        if let url = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(trackID, tag: Uncensor.shared.audioCacheTag(for: trackID)), in: Storage.stream) {
             urls.append(url)
         }
         if let url = TrackFiles.existing(id: trackID, in: Storage.stream) {

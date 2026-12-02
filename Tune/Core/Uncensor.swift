@@ -420,6 +420,21 @@ final class Uncensor {
         return state.canonicalAudioURL(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog, autoOn: autoOn(id))
     }
 
+    func canonicalAudioRev(for id: String) -> String? {
+        if localAudio(id) != nil { return nil }
+        return state.canonicalAudioRev(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog, autoOn: autoOn(id))
+    }
+
+    func canonicalAudioDurationMs(for id: String) -> Int? {
+        if localAudio(id) != nil { return nil }
+        return state.canonicalAudioDurationMs(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog, autoOn: autoOn(id))
+    }
+
+    func audioCacheTag(for id: String) -> String? {
+        if localAudio(id) != nil { return nil }
+        return state.audioCacheTag(id, uncensorEnabled: Settings.uncensor, catalogEnabled: Settings.catalog, autoOn: autoOn(id))
+    }
+
     func refreshTrackMetadata(_ track: Track) -> Track {
         guard let raw = catalogTrack(track.id), let parsed = API.parseTrack(raw) else { return track }
         var updated = track

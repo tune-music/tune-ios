@@ -27,6 +27,7 @@ struct CatalogTests {
         testWaveV2ContextAndCatalogIsolation()
         testSyntheticWaveSeedResolution()
         testChronologicalHistoryMerge()
+        testAudioRevAndCacheTagDetection()
         print("Catalog unit checks passed")
     }
 
@@ -955,5 +956,42 @@ struct CatalogTests {
             timeZone: tz
         )
         assertCheck(tied.map(\.id) == ["100", "9000000046"], "Same-day untimed remote track must precede catalog track")
+    }
+
+    private static func testAudioRevAndCacheTagDetection() {
+        let state = CatalogState()
+        let rootV1: [String: Any] = [
+            "sources": [[
+                "tracks": ["9000000048": ["title": "Zatoichi", "durationMs": 196_545]],
+                "tracksStorages": [[
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "tracks": [
+                        "9000000048": ["url": "9000000048", "durationMs": 196_545, "rev": "rev-zatoichi"]
+                    ]
+                ]]
+            ]]
+        ]
+        state.setCatalog(rootV1)
+        assertCheck(state.canonicalAudioRev("9000000048", uncensorEnabled: true, catalogEnabled: true) == "rev-zatoichi", "audioRev must be parsed")
+        assertCheck(state.canonicalAudioDurationMs("9000000048", uncensorEnabled: true, catalogEnabled: true) == 196_545, "audioDurationMs must be parsed")
+        let tagV1 = state.audioCacheTag("9000000048", uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(TrackFiles.Version.uncensored.cacheID("9000000048", tag: tagV1) != TrackFiles.Version.uncensored.cacheID("9000000048"), "Tagged cacheID must include tag")
+
+        let rootV2: [String: Any] = [
+            "sources": [[
+                "tracks": ["9000000048": ["title": "erdtree", "durationMs": 90_419]],
+                "tracksStorages": [[
+                    "urlTemplate": "https://cat.example.org/%%.mp3",
+                    "tracks": [
+                        "9000000048": ["url": "9000000048", "durationMs": 90_419, "rev": "rev-erdtree"]
+                    ]
+                ]]
+            ]]
+        ]
+        state.setCatalog(rootV2)
+        assertCheck(state.canonicalAudioRev("9000000048", uncensorEnabled: true, catalogEnabled: true) == "rev-erdtree", "Updated audioRev must be parsed")
+        assertCheck(state.canonicalAudioDurationMs("9000000048", uncensorEnabled: true, catalogEnabled: true) == 90_419, "Updated audioDurationMs must be parsed")
+        let tagV2 = state.audioCacheTag("9000000048", uncensorEnabled: true, catalogEnabled: true)
+        assertCheck(tagV1 != tagV2, "audioCacheTag must change when rev or duration changes under the same URL")
     }
 }

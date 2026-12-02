@@ -13,6 +13,8 @@ final class Downloads: ObservableObject {
         var date: Date
         var version: TrackFiles.Version? = nil
         var sourceURL: String? = nil
+        var audioRev: String? = nil
+        var audioDurationMs: Int? = nil
     }
 
     /// То, что переживает перезапуск: недокачанное и то, что скачать не вышло.
@@ -111,7 +113,41 @@ final class Downloads: ObservableObject {
     }
 
     func fileURL(for id: String) -> URL? {
-        files[id].map { Storage.tracks.appendingPathComponent($0) }
+        guard let file = files[id] else { return nil }
+        if !Connectivity.shared.offline,
+           let entry = entries.first(where: { $0.track.id == id }),
+           replaceIDs.contains(id) || isAudioStale(entry) {
+            return nil
+        }
+        return Storage.tracks.appendingPathComponent(file)
+    }
+
+    private func removeUncensoredStreamCache(for id: String) {
+        TrackFiles.remove(id: id, in: Storage.stream)
+        TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(id), in: Storage.stream)
+        if let tag = Uncensor.shared.audioCacheTag(for: id) {
+            TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(id, tag: tag), in: Storage.stream)
+        }
+    }
+
+    private func isAudioStale(_ entry: Entry) -> Bool {
+        let id = entry.track.id
+        guard Uncensor.shared.localAudio(id) == nil,
+              MetadataOverrides.shared.value(.track, id)?.usePlugin != false,
+              let currentURL = Uncensor.shared.canonicalAudioURL(for: id) else {
+            return false
+        }
+        let savedVersion = entry.version ?? ((entry.track.uncensored || entry.track.isCatalog) ? .uncensored : .yandex)
+        if savedVersion != .uncensored { return true }
+        if let savedURL = entry.sourceURL, savedURL != currentURL { return true }
+        if entry.sourceURL == nil && Uncensor.shared.isCatalogTrack(id) && !entry.track.isCatalog { return true }
+        if let currentRev = Uncensor.shared.canonicalAudioRev(for: id), entry.audioRev != currentRev { return true }
+        let savedDur = entry.audioDurationMs ?? entry.track.durationMs
+        if savedDur > 0, let currentDur = Uncensor.shared.canonicalAudioDurationMs(for: id), currentDur > 0,
+           abs(savedDur - currentDur) > 2000 {
+            return true
+        }
+        return false
     }
 
     func version(for id: String) -> TrackFiles.Version? {
@@ -234,21 +270,22 @@ final class Downloads: ObservableObject {
         for i in entries.indices {
             let oldEntry = entries[i]
             let id = oldEntry.track.id
+            let preservedDuration = oldEntry.audioDurationMs ?? oldEntry.track.durationMs
             let refreshed = Uncensor.shared.refreshTrackMetadata(oldEntry.track)
             if refreshed != oldEntry.track {
                 entries[i].track = refreshed
+                if entries[i].audioDurationMs == nil && preservedDuration > 0 {
+                    entries[i].audioDurationMs = preservedDuration
+                }
                 metaChanged = true
             }
             guard Uncensor.shared.localAudio(id) == nil,
                   MetadataOverrides.shared.value(.track, id)?.usePlugin != false else { continue }
             guard let currentURL = Uncensor.shared.canonicalAudioURL(for: id) else { continue }
             let savedVersion = oldEntry.version ?? ((oldEntry.track.uncensored || oldEntry.track.isCatalog) ? .uncensored : .yandex)
-            let needsAudio = savedVersion != .uncensored
-                || (oldEntry.sourceURL != nil && oldEntry.sourceURL != currentURL)
-                || (oldEntry.sourceURL == nil && Uncensor.shared.isCatalogTrack(id) && !oldEntry.track.isCatalog)
+            let needsAudio = isAudioStale(oldEntry)
             if needsAudio {
-                TrackFiles.remove(id: id, in: Storage.stream)
-                TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(id), in: Storage.stream)
+                removeUncensoredStreamCache(for: id)
                 if !Connectivity.shared.offline, !holding, !paused, active[id] == nil, !replaceIDs.contains(id) {
                     replaceIDs.insert(id)
                     active[id] = 0
@@ -256,9 +293,15 @@ final class Downloads: ObservableObject {
                     queue.append(refreshed)
                     queued = true
                 }
-            } else if savedVersion == .uncensored && oldEntry.sourceURL == nil {
-                entries[i].sourceURL = currentURL
-                metaChanged = true
+            } else if savedVersion == .uncensored {
+                if oldEntry.sourceURL == nil {
+                    entries[i].sourceURL = currentURL
+                    metaChanged = true
+                }
+                if oldEntry.audioDurationMs == nil && preservedDuration > 0 {
+                    entries[i].audioDurationMs = preservedDuration
+                    metaChanged = true
+                }
             }
         }
         if metaChanged { save() }
@@ -296,18 +339,42 @@ final class Downloads: ObservableObject {
             }
             let updatedTrack = Uncensor.shared.refreshTrackMetadata(track)
             let canonURL = source.version == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
+            let canonRev = source.version == .uncensored ? Uncensor.shared.canonicalAudioRev(for: track.id) : nil
+            let canonDur = source.version == .uncensored
+                ? (Uncensor.shared.canonicalAudioDurationMs(for: track.id) ?? (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil))
+                : (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil)
             await ImageLoader.shared.pin(updatedTrack.cover)
             let bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             if let existingIndex = entries.firstIndex(where: { $0.track.id == track.id }) {
                 let keptDate = entries[existingIndex].date
-                entries[existingIndex] = Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: keptDate, version: source.version, sourceURL: canonURL)
+                entries[existingIndex] = Entry(
+                    track: updatedTrack,
+                    file: file.lastPathComponent,
+                    bytes: bytes,
+                    date: keptDate,
+                    version: source.version,
+                    sourceURL: canonURL,
+                    audioRev: canonRev,
+                    audioDurationMs: canonDur
+                )
             } else {
-                entries.insert(Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: Date(), version: source.version, sourceURL: canonURL), at: 0)
+                entries.insert(
+                    Entry(
+                        track: updatedTrack,
+                        file: file.lastPathComponent,
+                        bytes: bytes,
+                        date: Date(),
+                        version: source.version,
+                        sourceURL: canonURL,
+                        audioRev: canonRev,
+                        audioDurationMs: canonDur
+                    ),
+                    at: 0
+                )
             }
             files[track.id] = file.lastPathComponent
             downloadedIds.insert(track.id)
-            TrackFiles.remove(id: track.id, in: Storage.stream)
-            TrackFiles.remove(id: TrackFiles.Version.uncensored.cacheID(track.id), in: Storage.stream)
+            removeUncensoredStreamCache(for: track.id)
             pendingAssets.insert(track.id)
             deferredAssets.remove(track.id)
             checkedLyrics.removeValue(forKey: track.id)

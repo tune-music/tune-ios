@@ -33,8 +33,11 @@ enum TrackFiles {
             }
         }
 
-        func cacheID(_ id: String) -> String {
-            "version-\(rawValue)-\(id)"
+        func cacheID(_ id: String, tag: String? = nil) -> String {
+            if self == .uncensored, let tag, !tag.isEmpty {
+                return "version-\(rawValue)-\(id)-\(tag)"
+            }
+            return "version-\(rawValue)-\(id)"
         }
     }
 
@@ -69,7 +72,8 @@ enum TrackFiles {
 
     static func versionFile(for track: Track, version: Version, quality: String) async throws -> URL {
         if version == .uncensored, let local = Uncensor.shared.localAudio(track.id) { return local }
-        let id = version.cacheID(track.id)
+        let tag = version == .uncensored ? Uncensor.shared.audioCacheTag(for: track.id) : nil
+        let id = version.cacheID(track.id, tag: tag)
         if let file = existing(id: id, in: Storage.stream) { return file }
         if Settings.offlineMode { throw TuneError("Для этой версии нужно подключение к интернету") }
         let source = try await source(for: track, quality: quality, version: version)
