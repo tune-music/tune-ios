@@ -70,8 +70,12 @@ final class Session: ObservableObject {
             }
             let catalogLikes = CatalogLibraryStore.shared.likedTracks
             let localIDs = Self.uniqueIDs(catalogLikes + localLikedTracks.map(\.id))
-            let local = Set(localIDs)
-            likedIds = localIDs + saved.liked.filter { !local.contains($0) && (Settings.catalog || !TuneCatalogID.isSyntheticTrack($0)) }
+            likedIds = Self.reconcileOrderedLikes(
+                existing: saved.liked,
+                catalogLikes: catalogLikes,
+                pendingLocal: localIDs,
+                catalogEnabled: Settings.catalog
+            )
             likedSet = Set(likedIds)
             playlists = saved.playlists.filter { !TuneSyncCodec.isSyncPlaylist(title: $0.title, description: $0.description) }
             for pl in playlists {
@@ -125,11 +129,40 @@ final class Session: ObservableObject {
         NotificationCenter.default.post(name: Self.catalogLibrarySynced, object: nil)
     }
 
+    private static func reconcileOrderedLikes(
+        existing: [String],
+        catalogLikes: [String],
+        pendingLocal: [String],
+        catalogEnabled: Bool
+    ) -> [String] {
+        let catalogSet = Set(catalogEnabled ? catalogLikes : [])
+        let pendingSet = Set(pendingLocal)
+        let existingSet = Set(existing)
+        var head: [String] = []
+        for id in catalogLikes where catalogEnabled && !existingSet.contains(id) {
+            head.append(id)
+        }
+        for id in pendingLocal where !existingSet.contains(id) {
+            head.append(id)
+        }
+        let kept = existing.filter { id in
+            if TuneCatalogID.isSyntheticTrack(id) {
+                return catalogSet.contains(id) || pendingSet.contains(id)
+            }
+            return true
+        }
+        return uniqueIDs(head + kept)
+    }
+
     func reconcileCatalogVisibility() {
         guard !Demo.on else { return }
         let catalogLikes = Settings.catalog ? CatalogLibraryStore.shared.likedTracks : []
-        let yandexLikes = likedIds.filter { !TuneCatalogID.isSyntheticTrack($0) }
-        let nextLikes = Self.uniqueIDs(catalogLikes + yandexLikes)
+        let nextLikes = Self.reconcileOrderedLikes(
+            existing: likedIds,
+            catalogLikes: catalogLikes,
+            pendingLocal: localLikedTracks.map(\.id),
+            catalogEnabled: Settings.catalog
+        )
         if nextLikes != likedIds {
             likedIds = nextLikes
             likedSet = Set(nextLikes)

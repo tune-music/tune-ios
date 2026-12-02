@@ -298,8 +298,12 @@ final class Downloads: ObservableObject {
             let canonURL = source.version == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
             await ImageLoader.shared.pin(updatedTrack.cover)
             let bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            entries.removeAll { $0.track.id == track.id }
-            entries.insert(Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: Date(), version: source.version, sourceURL: canonURL), at: 0)
+            if let existingIndex = entries.firstIndex(where: { $0.track.id == track.id }) {
+                let keptDate = entries[existingIndex].date
+                entries[existingIndex] = Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: keptDate, version: source.version, sourceURL: canonURL)
+            } else {
+                entries.insert(Entry(track: updatedTrack, file: file.lastPathComponent, bytes: bytes, date: Date(), version: source.version, sourceURL: canonURL), at: 0)
+            }
             files[track.id] = file.lastPathComponent
             downloadedIds.insert(track.id)
             TrackFiles.remove(id: track.id, in: Storage.stream)
