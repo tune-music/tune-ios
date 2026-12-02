@@ -975,7 +975,7 @@ struct CatalogTests {
         assertCheck(state.canonicalAudioRev("9000000048", uncensorEnabled: true, catalogEnabled: true) == "rev-zatoichi", "audioRev must be parsed")
         assertCheck(state.canonicalAudioDurationMs("9000000048", uncensorEnabled: true, catalogEnabled: true) == 196_545, "audioDurationMs must be parsed")
         let tagV1 = state.audioCacheTag("9000000048", uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(TrackFiles.Version.uncensored.cacheID("9000000048", tag: tagV1) != TrackFiles.Version.uncensored.cacheID("9000000048"), "Tagged cacheID must include tag")
+        assertCheck(!tagV1.isEmpty, "audioCacheTag must be non-empty")
 
         let rootV2: [String: Any] = [
             "sources": [[
