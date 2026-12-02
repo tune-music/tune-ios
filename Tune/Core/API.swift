@@ -32,6 +32,8 @@ final class API {
     private let signKey = SymmetricKey(data: Data("kzqU4XhfCaY6B6JTHODeq5".utf8))
     private let from = "tune-ios"
     private let lyricsInFlight = LyricsInFlight()
+    private let waveHistoryLock = NSLock()
+    private var recentSyntheticWaveTrackIDs: [String] = []
     private let http: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
@@ -1725,34 +1727,74 @@ final class API {
         _ = try await post(path)
     }
 
+    private func recentSyntheticWaveQueue() -> [String] {
+        waveHistoryLock.lock()
+        defer { waveHistoryLock.unlock() }
+        return recentSyntheticWaveTrackIDs
+    }
+
+    private func recordSyntheticWaveTracks(_ tracks: [Track]) {
+        let realIDs = tracks.prefix(8).map(\.id).filter { !TuneCatalogID.isSyntheticTrack($0) }
+        guard !realIDs.isEmpty else { return }
+        waveHistoryLock.lock()
+        for id in realIDs {
+            recentSyntheticWaveTrackIDs.removeAll { $0 == id }
+            recentSyntheticWaveTrackIDs.append(id)
+        }
+        if recentSyntheticWaveTrackIDs.count > 20 {
+            recentSyntheticWaveTrackIDs.removeFirst(recentSyntheticWaveTrackIDs.count - 20)
+        }
+        waveHistoryLock.unlock()
+    }
+
     func waveNew(seeds: [String]) async throws -> Wave {
         let resolved = Uncensor.shared.resolveWaveSeeds(seeds)
-        func fetchWave(_ asked: [String]) async throws -> Wave {
-            let value = result(try await post("rotor/session/new", json: ["seeds": asked, "includeTracksInResponse": true, "allowExplicit": true]))
+        func fetchWave(_ asked: [String], includeQueue: Bool) async throws -> Wave {
+            var payload: [String: Any] = [
+                "seeds": asked,
+                "includeTracksInResponse": true,
+                "allowExplicit": true,
+            ]
+            if resolved.synthetic {
+                payload["interactive"] = true
+                if includeQueue {
+                    let recent = recentSyntheticWaveQueue()
+                    if !recent.isEmpty { payload["queue"] = recent }
+                }
+            }
+            let value = result(try await post("rotor/session/new", json: payload))
             guard let session = value["radioSessionId"].string else { throw APIError.server("Яндекс не запустил волну") }
             return Wave(session: session, tracks: Self.parseSequence(value))
         }
         var wave: Wave
         do {
-            wave = try await fetchWave(resolved.yandexSeeds)
+            wave = try await fetchWave(resolved.yandexSeeds, includeQueue: resolved.synthetic)
+            if resolved.synthetic && wave.tracks.isEmpty && resolved.simpleSeeds != resolved.yandexSeeds {
+                wave = (try? await fetchWave(resolved.simpleSeeds, includeQueue: false)) ?? wave
+            }
             if resolved.synthetic && wave.tracks.isEmpty && resolved.fallbackSeeds != resolved.yandexSeeds {
-                wave = (try? await fetchWave(resolved.fallbackSeeds)) ?? wave
+                wave = (try? await fetchWave(resolved.fallbackSeeds, includeQueue: false)) ?? wave
             }
         } catch {
             guard resolved.synthetic else { throw error }
-            do {
-                wave = try await fetchWave(resolved.fallbackSeeds)
-            } catch {
-                wave = try await fetchWave(["user:onyourwave"])
+            if let retried = try? await fetchWave(resolved.yandexSeeds, includeQueue: false), !retried.tracks.isEmpty {
+                wave = retried
+            } else if let simple = try? await fetchWave(resolved.simpleSeeds, includeQueue: false), !simple.tracks.isEmpty {
+                wave = simple
+            } else if let fb = try? await fetchWave(resolved.fallbackSeeds, includeQueue: false), !fb.tracks.isEmpty {
+                wave = fb
+            } else {
+                wave = try await fetchWave(["user:onyourwave"], includeQueue: false)
             }
         }
-        if resolved.synthetic,
-           let leadID = resolved.leadingTrackID,
-           let leadJSON = Uncensor.shared.catalogTrack(leadID),
-           var leadTrack = Self.parseTrack(leadJSON),
-           !wave.tracks.contains(where: { $0.id == leadID }) {
-            leadTrack.batch = nil
-            wave.tracks.insert(leadTrack, at: 0)
+        if resolved.synthetic {
+            wave.tracks = CatalogIndex.shapeSyntheticWaveTracks(
+                wave.tracks,
+                targetEnergy: resolved.targetEnergy,
+                targetBpm: resolved.targetBpm,
+                excludedIDs: resolved.excludedTrackIDs
+            )
+            recordSyntheticWaveTracks(wave.tracks)
         }
         return wave
     }

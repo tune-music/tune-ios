@@ -787,12 +787,16 @@ struct CatalogTests {
                 "tracks": [
                     "9000000002": [
                         "title": "Real Artist Synthetic",
-                        "artists": [["id": 453589, "name": "Валентин Стрыкало"]]
+                        "artists": [["id": 453589, "name": "Валентин Стрыкало"]],
+                        "similarArtists": ["5399221", "6721519", "2419090", "6371054"],
+                        "genres": ["local-indie"],
+                        "language": "russian",
+                        "audioProfile": ["energy": 0.35, "bass": 0.25, "brightness": 0.3, "tempo": 92, "pulse": 0.3, "mood": "sad"]
                     ],
                     "9000000003": [
                         "title": "Similar Artist Synthetic",
                         "artists": [["id": 90000001, "name": "Syn Artist"]],
-                        "similarArtists": ["5399221"]
+                        "similarArtists": ["5399221", "6721519"]
                     ],
                     "9000000004": [
                         "title": "Genre Only Synthetic",
@@ -825,29 +829,75 @@ struct CatalogTests {
         state.setFck(fckRoot)
         state.setCatalog(catRoot)
 
-        let t1 = state.resolveWaveSeeds(["track:9000000002"], uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(t1.synthetic && t1.yandexSeeds == ["artist:453589"] && t1.leadingTrackID == "9000000002", "Track with real artist mismatch: \(t1)")
-
-        let t2 = state.resolveWaveSeeds(["track:9000000003"], uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(t2.synthetic && t2.yandexSeeds == ["artist:5399221"] && t2.leadingTrackID == "9000000003", "Track with similarArtists mismatch: \(t2)")
-
-        let t3 = state.resolveWaveSeeds(["track:9000000004"], uncensorEnabled: true, catalogEnabled: true)
+        let t1 = state.resolveWaveSeeds(["track:9000000002"], uncensorEnabled: true, catalogEnabled: true, randomInt: { _ in 0 })
         assertCheck(
-            t3.synthetic && t3.yandexSeeds == ["genre:local-indie"]
-                && t3.fallbackSeeds.contains("user:onyourwave")
-                && t3.fallbackSeeds.contains("settingMoodEnergy:active")
-                && t3.fallbackSeeds.contains("settingLanguage:russian"),
-            "Genre + fallback seeds mismatch: \(t3)"
+            t1.synthetic
+                && t1.yandexSeeds.contains("artist:453589")
+                && t1.yandexSeeds.contains("settingMoodEnergy:sad")
+                && t1.yandexSeeds.contains("settingLanguage:russian")
+                && t1.yandexSeeds.filter { $0.hasPrefix("artist:") }.count == 3
+                && t1.simpleSeeds == ["artist:453589"]
+                && t1.excludedTrackIDs == ["9000000002"]
+                && (t1.targetEnergy ?? 0) > 0.3,
+            "Track with real artist + mood/similar mismatch: \(t1)"
         )
 
-        let alb = state.resolveWaveSeeds(["album:900000001"], uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(alb.synthetic && alb.yandexSeeds == ["genre:local-indie"] && alb.leadingTrackID == "9000000004", "Synthetic album seed mismatch: \(alb)")
+        let t2 = state.resolveWaveSeeds(["track:9000000003"], uncensorEnabled: true, catalogEnabled: true, randomInt: { _ in 0 })
+        assertCheck(
+            t2.synthetic && t2.yandexSeeds.contains("artist:5399221") && t2.excludedTrackIDs == ["9000000003"],
+            "Track with similarArtists mismatch: \(t2)"
+        )
 
-        let art = state.resolveWaveSeeds(["artist:90000001"], uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(art.synthetic && art.yandexSeeds == ["artist:5399221"] && art.leadingTrackID == "9000000003", "Synthetic artist seed mismatch: \(art)")
+        let t3 = state.resolveWaveSeeds(["track:9000000004"], uncensorEnabled: true, catalogEnabled: true, randomInt: { _ in 0 })
+        assertCheck(
+            t3.synthetic
+                && t3.yandexSeeds.contains("genre:local-indie")
+                && t3.yandexSeeds.contains("settingMoodEnergy:active")
+                && t3.yandexSeeds.contains("settingLanguage:russian")
+                && t3.fallbackSeeds.contains("user:onyourwave"),
+            "Genre + active mood seeds mismatch: \(t3)"
+        )
+
+        let alb = state.resolveWaveSeeds(["album:900000001"], uncensorEnabled: true, catalogEnabled: true, randomInt: { _ in 0 })
+        assertCheck(alb.synthetic && alb.yandexSeeds.contains("genre:local-indie") && alb.excludedTrackIDs.isEmpty, "Synthetic album seed mismatch: \(alb)")
+
+        let art = state.resolveWaveSeeds(["artist:90000001"], uncensorEnabled: true, catalogEnabled: true, randomInt: { _ in 0 })
+        assertCheck(art.synthetic && art.yandexSeeds.contains("artist:5399221") && art.excludedTrackIDs.isEmpty, "Synthetic artist seed mismatch: \(art)")
 
         let real = state.resolveWaveSeeds(["track:12345"], uncensorEnabled: true, catalogEnabled: true)
-        assertCheck(!real.synthetic && real.yandexSeeds == ["track:12345"] && real.leadingTrackID == nil, "Real seed must pass through unchanged")
+        assertCheck(!real.synthetic && real.yandexSeeds == ["track:12345"] && real.excludedTrackIDs.isEmpty, "Real seed must pass through unchanged")
+
+        func makeTrack(_ id: String, artistID: String, energy: Double) -> Track {
+            var tr = Track(
+                id: id, title: id, version: nil, artists: artistID,
+                artistList: [ArtistRef(id: artistID, name: artistID)],
+                durationMs: 180_000, cover: nil, albumId: nil, albumTitle: "",
+                explicit: false, hasLyrics: false, unavailable: false, uncensored: false,
+                batch: nil, loudness: nil, peak: nil, fade: nil, mixFade: nil, ugc: false
+            )
+            tr.waveEnergy = energy
+            return tr
+        }
+        let shaped = CatalogIndex.shapeSyntheticWaveTracks(
+            [
+                makeTrack("9000000002", artistID: "1", energy: 0.35),
+                makeTrack("101", artistID: "10", energy: 0.90),
+                makeTrack("102", artistID: "20", energy: 0.34),
+                makeTrack("103", artistID: "20", energy: 0.36),
+                makeTrack("104", artistID: "30", energy: 0.37),
+            ],
+            targetEnergy: 0.35,
+            targetBpm: nil,
+            excludedIDs: ["9000000002"],
+            jitter: { 0.0 }
+        )
+        assertCheck(
+            !shaped.contains { $0.id == "9000000002" }
+                && shaped.count == 4
+                && shaped[0].id == "102"
+                && shaped[1].artistList.first?.id != shaped[0].artistList.first?.id,
+            "Shaped wave tracks mismatch: \(shaped.map(\.id))"
+        )
 
         let canon = state.canonicalAudioURL("9000000002", uncensorEnabled: true, catalogEnabled: true)
         assertCheck(canon == "https://cat.example.org/9000000002.mp3", "Catalog URL must override FckCensor URL, got \(canon ?? "nil")")

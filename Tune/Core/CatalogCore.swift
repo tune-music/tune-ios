@@ -422,7 +422,12 @@ final class CatalogState {
         return list.files[id]
     }
 
-    func resolveWaveSeeds(_ seeds: [String], uncensorEnabled: Bool, catalogEnabled: Bool) -> ResolvedWaveSeeds {
+    func resolveWaveSeeds(
+        _ seeds: [String],
+        uncensorEnabled: Bool,
+        catalogEnabled: Bool,
+        randomInt: (Int) -> Int = { Int.random(in: 0..<$0) }
+    ) -> ResolvedWaveSeeds {
         func syntheticSeedKind(_ seed: String) -> (kind: String, id: String)? {
             if seed.hasPrefix("track:") {
                 let id = String(seed.dropFirst("track:".count))
@@ -450,7 +455,15 @@ final class CatalogState {
 
         let matched = seeds.compactMap(syntheticSeedKind)
         guard !matched.isEmpty else {
-            return ResolvedWaveSeeds(yandexSeeds: seeds, fallbackSeeds: ["user:onyourwave"], leadingTrackID: nil, synthetic: false)
+            return ResolvedWaveSeeds(
+                yandexSeeds: seeds,
+                simpleSeeds: seeds,
+                fallbackSeeds: ["user:onyourwave"],
+                excludedTrackIDs: [],
+                targetEnergy: nil,
+                targetBpm: nil,
+                synthetic: false
+            )
         }
 
         let extras = seeds.filter { syntheticSeedKind($0) == nil }
@@ -461,12 +474,36 @@ final class CatalogState {
         var realArtistIDs: [String] = []
         var similarArtistIDs: [String] = []
         var genres: [String] = []
-        var leadID: String? = nil
+        var excludedTrackIDs: Set<String> = []
         var moodHint: AudioMood? = nil
+        var moodMixed = false
         var langHint: WaveLanguage? = nil
+        var langMixed = false
+        var targetEnergy: Double? = nil
+        var targetBpm: Double? = nil
 
         func addUnique(_ value: String, to target: inout [String]) {
             if !value.isEmpty, !target.contains(value) { target.append(value) }
+        }
+
+        func sampleDistinct(_ pool: [String], count: Int) -> [String] {
+            guard count > 0, !pool.isEmpty else { return [] }
+            if pool.count <= count { return pool }
+            var remaining = pool
+            var picked: [String] = []
+            if count >= 2 && remaining.count >= 4 {
+                let half = remaining.count / 2
+                let idx1 = max(0, min(half - 1, randomInt(half)))
+                picked.append(remaining.remove(at: idx1))
+                let tailCount = max(1, remaining.count - max(0, half - 1))
+                let idx2 = max(0, min(remaining.count - 1, (half - 1) + randomInt(tailCount)))
+                picked.append(remaining.remove(at: idx2))
+            }
+            while picked.count < count, !remaining.isEmpty {
+                let idx = max(0, min(remaining.count - 1, randomInt(remaining.count)))
+                picked.append(remaining.remove(at: idx))
+            }
+            return picked
         }
 
         func collectArtists(from raw: Any?) {
@@ -477,7 +514,7 @@ final class CatalogState {
             }
         }
 
-        func inspectTrack(_ tid: String) {
+        func inspectTrack(_ tid: String, recordProfile: Bool) {
             if !TuneCatalogID.isSyntheticTrack(tid), TuneCatalogID.isNumeric(tid) {
                 addUnique(tid, to: &realTrackIDs)
             }
@@ -498,19 +535,33 @@ final class CatalogState {
             if let ag = (albumFields?["genre"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 addUnique(ag, to: &genres)
             }
-            if moodHint == nil, let rawProf = fields?["audioProfile"] as? [String: Any], let prof = AudioProfile(json: rawProf) {
-                moodHint = prof.mood
+            if let rawProf = fields?["audioProfile"] as? [String: Any], let prof = AudioProfile(json: rawProf) {
+                if recordProfile && targetEnergy == nil {
+                    targetEnergy = Double(prof.energy)
+                    if prof.tempo >= 30 && prof.tempo <= 240 {
+                        targetBpm = Double(prof.tempo)
+                    }
+                }
+                if let existing = moodHint, existing != prof.mood {
+                    moodMixed = true
+                } else {
+                    moodHint = prof.mood
+                }
             }
-            if langHint == nil, let rawLang = fields?["language"] as? String, let lang = WaveLanguage(wire: rawLang) {
-                langHint = lang
+            if let rawLang = fields?["language"] as? String, let lang = WaveLanguage(wire: rawLang) {
+                if let existing = langHint, existing != lang {
+                    langMixed = true
+                } else {
+                    langHint = lang
+                }
             }
         }
 
         for item in matched {
             switch item.kind {
             case "track":
-                if leadID == nil, list?.files[item.id] != nil { leadID = item.id }
-                inspectTrack(item.id)
+                excludedTrackIDs.insert(item.id)
+                inspectTrack(item.id, recordProfile: true)
             case "album":
                 guard let list else { break }
                 if let album = list.albums[item.id] {
@@ -520,10 +571,7 @@ final class CatalogState {
                     }
                     let trackIDs = ((album["volumes"] as? [Any]) ?? []).flatMap { ($0 as? [Any])?.compactMap { CatalogIndex.id(of: $0) } ?? [] }
                     for tid in trackIDs {
-                        if leadID == nil, TuneCatalogID.isSyntheticTrack(tid), list.files[tid] != nil {
-                            leadID = tid
-                        }
-                        inspectTrack(tid)
+                        inspectTrack(tid, recordProfile: false)
                     }
                 }
             case "artist":
@@ -533,8 +581,7 @@ final class CatalogState {
                 var seenTracks = Set<String>()
                 let tids = (ins.tracks + cat.tracks).filter { seenTracks.insert($0).inserted }
                 for tid in tids {
-                    if leadID == nil, list.files[tid] != nil { leadID = tid }
-                    inspectTrack(tid)
+                    inspectTrack(tid, recordProfile: false)
                 }
                 for aid in (ins.albums + cat.albums) {
                     if let album = list.albums[aid] {
@@ -548,48 +595,88 @@ final class CatalogState {
                 guard let list, let fields = list.playlists[item.id] else { break }
                 let tids = CatalogIndex.idList(fields["tracks"])
                 for tid in tids {
-                    if leadID == nil, TuneCatalogID.isSyntheticTrack(tid), list.files[tid] != nil {
-                        leadID = tid
-                    }
-                    inspectTrack(tid)
+                    inspectTrack(tid, recordProfile: false)
                 }
             default:
                 break
             }
         }
 
-        var primary: [String]
-        if let tid = realTrackIDs.first {
-            primary = ["track:\(tid)"]
-        } else if let aid = realArtistIDs.first {
-            primary = ["artist:\(aid)"]
-        } else if let sid = similarArtistIDs.first {
-            primary = ["artist:\(sid)"]
+        let effectiveMood = moodMixed ? nil : moodHint
+        let effectiveLang = langMixed ? nil : langHint
+
+        var settingSeeds: [String] = []
+        if let mood = effectiveMood, !extras.contains(where: { $0.hasPrefix("settingMoodEnergy:") }) {
+            settingSeeds.append("settingMoodEnergy:\(mood.rawValue)")
+        }
+        if let lang = effectiveLang, !extras.contains(where: { $0.hasPrefix("settingLanguage:") }) {
+            switch lang {
+            case .russian: settingSeeds.append("settingLanguage:russian")
+            case .foreign: settingSeeds.append("settingLanguage:not-russian")
+            case .instrumental: settingSeeds.append("settingLanguage:without-words")
+            }
+        }
+
+        let simpleBase: [String]
+        var primary: [String] = []
+        if !realTrackIDs.isEmpty {
+            let pickedTracks = sampleDistinct(realTrackIDs, count: min(5, realTrackIDs.count))
+            primary = pickedTracks.map { "track:\($0)" }
+            simpleBase = ["track:\(realTrackIDs[0])"]
+        } else if !realArtistIDs.isEmpty {
+            let mainArtist = realArtistIDs[0]
+            addUnique("artist:\(mainArtist)", to: &primary)
+            for aid in realArtistIDs.dropFirst().prefix(1) {
+                addUnique("artist:\(aid)", to: &primary)
+            }
+            let simPool = similarArtistIDs.filter { !realArtistIDs.contains($0) }
+            for sid in sampleDistinct(simPool, count: max(0, 3 - primary.count)) {
+                addUnique("artist:\(sid)", to: &primary)
+            }
+            simpleBase = ["artist:\(mainArtist)"]
+        } else if !similarArtistIDs.isEmpty {
+            let picked = sampleDistinct(similarArtistIDs, count: 3)
+            primary = picked.map { "artist:\($0)" }
+            simpleBase = ["artist:\(similarArtistIDs[0])"]
         } else if let genre = genres.first {
             primary = ["genre:\(genre)"]
+            simpleBase = ["genre:\(genre)"]
         } else {
             primary = ["user:onyourwave"]
+            simpleBase = ["user:onyourwave"]
+        }
+
+        if primary != ["user:onyourwave"] {
+            for s in settingSeeds where !primary.contains(s) {
+                primary.append(s)
+            }
         }
         for seed in extras where !primary.contains(seed) {
             primary.append(seed)
         }
 
-        var fallback = ["user:onyourwave"]
-        if let mood = moodHint {
-            fallback.append("settingMoodEnergy:\(mood.rawValue)")
+        var simpleSeeds = simpleBase
+        for seed in extras where !simpleSeeds.contains(seed) {
+            simpleSeeds.append(seed)
         }
-        if let lang = langHint {
-            switch lang {
-            case .russian: fallback.append("settingLanguage:russian")
-            case .foreign: fallback.append("settingLanguage:not-russian")
-            case .instrumental: fallback.append("settingLanguage:without-words")
-            }
+
+        var fallback = ["user:onyourwave"]
+        for s in settingSeeds where !fallback.contains(s) {
+            fallback.append(s)
         }
         for seed in extras where !fallback.contains(seed) {
             fallback.append(seed)
         }
 
-        return ResolvedWaveSeeds(yandexSeeds: primary, fallbackSeeds: fallback, leadingTrackID: leadID, synthetic: true)
+        return ResolvedWaveSeeds(
+            yandexSeeds: primary,
+            simpleSeeds: simpleSeeds,
+            fallbackSeeds: fallback,
+            excludedTrackIDs: excludedTrackIDs,
+            targetEnergy: targetEnergy,
+            targetBpm: targetBpm,
+            synthetic: true
+        )
     }
 
     func search(
@@ -2319,9 +2406,63 @@ final class StreamingAudioAnalyzer {
 
 struct ResolvedWaveSeeds: Equatable {
     var yandexSeeds: [String]
+    var simpleSeeds: [String]
     var fallbackSeeds: [String]
-    var leadingTrackID: String?
+    var excludedTrackIDs: Set<String>
+    var targetEnergy: Double?
+    var targetBpm: Double?
     var synthetic: Bool
+}
+
+extension CatalogIndex {
+    /// Фильтрует исходный трек волны и мягко упорядочивает стартовую порцию с учётом профиля звука,
+    /// небольшого разброса (чтобы повторы не застывали) и разноса одинаковых артистов.
+    static func shapeSyntheticWaveTracks(
+        _ tracks: [Track],
+        targetEnergy: Double?,
+        targetBpm: Double?,
+        excludedIDs: Set<String>,
+        jitter: () -> Double = { Double.random(in: -0.35...0.35) }
+    ) -> [Track] {
+        var seen = Set<String>()
+        let filtered = tracks.filter { !excludedIDs.contains($0.id) && seen.insert($0.id).inserted }
+        guard filtered.count >= 3 else { return filtered }
+
+        let n = Double(filtered.count)
+        let scored = filtered.enumerated().map { (idx, track) -> (track: Track, score: Double) in
+            var score = ((n - Double(idx)) / n) * 0.25 + jitter()
+            if let te = targetEnergy, let e = track.waveEnergy, e.isFinite {
+                score += max(0.0, 1.0 - abs(e - te) * 2.2) * 0.65
+            }
+            if let tb = targetBpm, tb >= 30, let b = track.waveBpm, b >= 30 {
+                let bDiff = min(abs(b - tb), abs(b - tb * 0.5), abs(b - tb * 2.0))
+                score += max(0.0, 1.0 - bDiff / 45.0) * 0.25
+            }
+            return (track, score)
+        }.sorted { $0.score > $1.score }
+
+        var remaining = scored.map(\.track)
+        var out: [Track] = []
+        out.reserveCapacity(remaining.count)
+
+        func primaryArtistKey(_ t: Track) -> String {
+            if let id = t.artistList.first?.id, !id.isEmpty { return "id:\(id)" }
+            let raw = (t.artistList.first?.name ?? t.artists.split(separator: ",").first.map(String.init) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return raw.isEmpty ? "" : "name:\(raw)"
+        }
+
+        while !remaining.isEmpty {
+            let lastKey = out.last.map(primaryArtistKey) ?? ""
+            let pickIdx = remaining.firstIndex {
+                let key = primaryArtistKey($0)
+                return lastKey.isEmpty || key.isEmpty || key != lastKey
+            } ?? 0
+            out.append(remaining.remove(at: pickIdx))
+        }
+        return out
+    }
 }
 
 enum WaveDiversity {
