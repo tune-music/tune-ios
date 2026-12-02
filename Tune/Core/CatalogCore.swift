@@ -3,6 +3,8 @@ import Foundation
 /// Разобранный список FckCensor или Каталога Tune (или их слияние).
 struct CatalogList {
     var files: [String: String] = [:]
+    var audioRevs: [String: String] = [:]
+    var audioDurations: [String: Int] = [:]
     var tracks: [String: [String: Any]] = [:]
     var albums: [String: [String: Any]] = [:]
     var artists: [String: [String: Any]] = [:]
@@ -100,8 +102,20 @@ enum CatalogIndex {
                         let object = item as? [String: Any]
                         guard let id = JSON(object?["id"] ?? item).idText, isID(id) else { continue }
                         list.files[id] = template.replacingOccurrences(of: "%%", with: id)
+                        if let rev = (object?["rev"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
+                            list.audioRevs[id] = rev
+                        } else {
+                            list.audioRevs.removeValue(forKey: id)
+                        }
                         if let duration = object?["durationMs"] as? NSNumber {
                             list.tracks[id, default: [:]]["durationMs"] = duration
+                            if duration.intValue > 0 {
+                                list.audioDurations[id] = duration.intValue
+                            } else {
+                                list.audioDurations.removeValue(forKey: id)
+                            }
+                        } else {
+                            list.audioDurations.removeValue(forKey: id)
                         }
                     }
                 }
@@ -117,6 +131,16 @@ enum CatalogIndex {
                     }
                     if let url, !url.isEmpty {
                         list.files[id] = url
+                        if let rev = (object?["rev"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
+                            list.audioRevs[id] = rev
+                        } else {
+                            list.audioRevs.removeValue(forKey: id)
+                        }
+                        if let duration = object?["durationMs"] as? NSNumber, duration.intValue > 0 {
+                            list.audioDurations[id] = duration.intValue
+                        } else {
+                            list.audioDurations.removeValue(forKey: id)
+                        }
                     }
                     if let duration = object?["durationMs"] as? NSNumber {
                         list.tracks[id, default: [:]]["durationMs"] = duration
@@ -420,6 +444,31 @@ final class CatalogState {
     func canonicalAudioURL(_ id: String, uncensorEnabled: Bool, catalogEnabled: Bool, autoOn: Bool = true) -> String? {
         guard autoOn, let list = current(uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled) else { return nil }
         return list.files[id]
+    }
+
+    func canonicalAudioRev(_ id: String, uncensorEnabled: Bool, catalogEnabled: Bool, autoOn: Bool = true) -> String? {
+        guard autoOn, let list = current(uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled) else { return nil }
+        return list.audioRevs[id]
+    }
+
+    func canonicalAudioDurationMs(_ id: String, uncensorEnabled: Bool, catalogEnabled: Bool, autoOn: Bool = true) -> Int? {
+        guard autoOn, let list = current(uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled) else { return nil }
+        if let dur = list.audioDurations[id], dur > 0 { return dur }
+        if let num = list.tracks[id]?["durationMs"] as? NSNumber, num.intValue > 0 { return num.intValue }
+        return nil
+    }
+
+    func audioCacheTag(_ id: String, uncensorEnabled: Bool, catalogEnabled: Bool, autoOn: Bool = true) -> String {
+        let url = canonicalAudioURL(id, uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled, autoOn: autoOn) ?? ""
+        let rev = canonicalAudioRev(id, uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled, autoOn: autoOn) ?? ""
+        let dur = canonicalAudioDurationMs(id, uncensorEnabled: uncensorEnabled, catalogEnabled: catalogEnabled, autoOn: autoOn) ?? 0
+        let raw = "\(url)|\(rev)|\(dur)"
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in raw.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
     }
 
     func resolveWaveSeeds(

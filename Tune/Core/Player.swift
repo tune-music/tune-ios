@@ -567,7 +567,7 @@ final class Player: NSObject, ObservableObject {
             return (await localAudioItem(file), Downloads.shared.version(for: track.id))
         }
         if Uncensor.shared.hasAudio(track.id),
-           let file = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(track.id), in: Storage.stream) {
+           let file = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)), in: Storage.stream) {
             return (await localAudioItem(file), .uncensored)
         }
         if (!Uncensor.shared.hasAudio(track.id) || Connectivity.shared.offline),
@@ -582,7 +582,7 @@ final class Player: NSObject, ObservableObject {
             item.audioTimePitchAlgorithm = sound.pitchAlgorithm
             return (item, source.version)
         }
-        let cacheID = source.version == .uncensored ? source.version.cacheID(track.id) : track.id
+        let cacheID = source.version == .uncensored ? source.version.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)) : track.id
         let file = try await TrackFiles.download(id: cacheID, from: source, to: Storage.stream)
         Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
         return (await localAudioItem(file), source.version)
@@ -790,6 +790,9 @@ final class Player: NSObject, ObservableObject {
         }
         if let version = selectedVersion, let track = current {
             TrackFiles.remove(id: version.cacheID(track.id), in: Storage.stream)
+            if version == .uncensored {
+                TrackFiles.remove(id: version.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)), in: Storage.stream)
+            }
             selectedVersion = nil
             versionTrackID = nil
             Session.shared.show("Выбранная версия не воспроизводится")
