@@ -792,7 +792,10 @@ struct TrackListScreen: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.immediately)
             .environment(\.editMode, .constant(reordering ? .active : .inactive))
-            .screenRefresh { await model.load(kind, force: true) }
+            .screenRefresh {
+                _ = await Uncensor.shared.refreshCatalog()
+                await model.load(kind, force: true)
+            }
             .onChange(of: model.tracks.count) { _ in
                 // Снимок прокрученной страницы: по нему проверяется читаемость шапки.
                 if Demo.screen == "albumscroll", rows.slots.indices.contains(7) {
