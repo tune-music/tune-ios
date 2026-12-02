@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 import MediaToolbox
 
 enum EightDMode: Int, CaseIterable, Identifiable {
@@ -199,6 +200,10 @@ final class AudioEffects {
         activeItemLock.unlock()
     }
 
+    func setActiveTimebase(_ timebase: CMTimebase?) {
+        haptics.setTimebase(timebase)
+    }
+
     func setPlaybackActive(_ active: Bool) {
         haptics.setPlaying(active)
     }
@@ -218,8 +223,12 @@ final class AudioEffects {
         return matches
     }
 
-    fileprivate func publishHaptics(_ frame: HapticFrame) {
-        haptics.publishFromAudioThread(frame)
+    fileprivate func publishBeat(mediaTime: Double, strength: Float, sharpness: Float, isKick: Bool) {
+        haptics.publishBeatFromAudioThread(mediaTime: mediaTime, strength: strength, sharpness: sharpness, isKick: isKick)
+    }
+
+    fileprivate func publishBass(mediaTime: Double, bassLevel: Float) {
+        haptics.publishBassFromAudioThread(mediaTime: mediaTime, bassLevel: bassLevel)
     }
 
     private func snapshot() -> SoundSettings? {
@@ -262,10 +271,11 @@ final class AudioEffects {
             unprepare: nil,
             process: { tap, frames, _, buffers, written, flags in
                 written.pointee = 0
-                guard MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flags, nil, written) == noErr,
+                var timeRange = CMTimeRange.invalid
+                guard MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flags, &timeRange, written) == noErr,
                       written.pointee > 0 else { return }
                 Unmanaged<Renderer>.fromOpaque(MTAudioProcessingTapGetStorage(tap))
-                    .takeUnretainedValue().render(buffers, frames: Int(written.pointee), flags: flags.pointee)
+                    .takeUnretainedValue().render(buffers, frames: Int(written.pointee), flags: flags.pointee, timeRange: timeRange)
             }
         )
         var tap: MTAudioProcessingTap?
@@ -488,6 +498,7 @@ final class AudioEffects {
         private var halls: [HallReverb] = []
         private var spatial: Spatial8D?
         private var hapticAnalyzer: HapticBeatAnalyzer?
+        private var fallbackStreamSec: Double = 0
         private var mono: [Float] = []
         private var headroom: Float = 1
         private var activeBands: UInt16 = 0
@@ -564,13 +575,14 @@ final class AudioEffects {
             headroom = preamp * powf(10, -boost / 20)
         }
 
-        func render(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int, flags: MTAudioProcessingTapFlags) {
+        func render(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int, flags: MTAudioProcessingTapFlags, timeRange: CMTimeRange) {
             guard formatSupported, !channels.isEmpty else { return }
             if flags & kMTAudioProcessingTapFlag_StartOfStream != 0 {
                 for channel in channels.indices { channels[channel] = Channel() }
                 for index in halls.indices { halls[index].reset() }
                 spatial?.reset()
                 hapticAnalyzer?.reset()
+                fallbackStreamSec = 0
                 meterBassLP = 0
             }
             if let settings = effects.snapshot(), settings != current {
@@ -638,10 +650,23 @@ final class AudioEffects {
                 if eightD { applySpatial8D(buffers, frames: frames, clamping: !reverb) }
                 if reverb { mixHall(buffers, frames: frames, echo: effectiveEcho) }
             }
-            if current.hapticsEnabled, effects.isActiveItem(itemID), var analyzer = hapticAnalyzer {
-                let frame = analyzer.analyze(list, frames: frames, mode: current.hapticsMode, sensitivity: current.hapticsSensitivity)
+            if current.hapticsEnabled, effects.isActiveItem(itemID), var analyzer = hapticAnalyzer, rate > 0 {
+                let startSec = (timeRange.start.isValid && timeRange.start.isNumeric) ? timeRange.start.seconds : fallbackStreamSec
+                analyzer.analyze(
+                    list,
+                    frames: frames,
+                    bufferStartSec: startSec,
+                    mode: current.hapticsMode,
+                    sensitivity: current.hapticsSensitivity,
+                    onBeat: { mediaTime, strength, sharpness, isKick in
+                        effects.publishBeat(mediaTime: mediaTime, strength: strength, sharpness: sharpness, isKick: isKick)
+                    },
+                    onBass: { mediaTime, bassLevel in
+                        effects.publishBass(mediaTime: mediaTime, bassLevel: bassLevel)
+                    }
+                )
                 hapticAnalyzer = analyzer
-                effects.publishHaptics(frame)
+                fallbackStreamSec = startSec + Double(frames) / Double(rate)
             }
         }
 
