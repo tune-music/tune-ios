@@ -20,7 +20,7 @@ enum HapticMode: Int, CaseIterable, Identifiable {
     var description: String {
         switch self {
         case .combo: return "Чёткие отстукивания в такт ритму и мягкая волна на глубоком басе."
-        case .beats: return "Точные акценты в ритм трека — бочка, рабочий барабан и грув без гула."
+        case .beats: return "Чёткие удары под бочку и рабочий барабан без реакции на бас и вокал."
         case .bass: return "Плавная тактильная волна только на низких частотах без реакции на вокал."
         }
     }
@@ -87,50 +87,52 @@ private struct BiquadFilter {
     }
 }
 
-/// 100 Гц детектор ритмических атак, темпа/фазы и глубокого баса без аллокаций памяти.
+/// 100 Гц прямой детектор атак бочки/рабочего с точным peak-picking и контур глубокого баса без аллокаций памяти.
 struct HapticBeatAnalyzer {
     private static let hopRateHz: Float = 100
-    private static let historyLen = 320
-    private static let minTempoHops = 120
-    private static let tempoUpdateHops = 15
     private static let bassEmitHops = 3
-    private static let minLag = 34 // ~176 BPM
-    private static let maxLag = 92 // ~65 BPM
 
     private let rate: Float
     private let hopSamples: Int
 
     private var subLp1 = BiquadFilter()
     private var subLp2 = BiquadFilter()
+    private var kickHp = BiquadFilter()
     private var kickLp = BiquadFilter()
+    private var snareBp = BiquadFilter()
     private var vocalBp = BiquadFilter()
-    private var highHp = BiquadFilter()
-
-    private var onsetHistory = [Float](repeating: 0, count: historyLen)
-    private var historyIndex = 0
-    private var historyFilled = 0
-    private var hopCounter = 0
 
     private var hopCount = 0
+    private var prevHopCount = 0
     private var sumTotalSq: Double = 0
     private var sumSubSq: Double = 0
     private var sumKickSq: Double = 0
+    private var prevSumKickSq: Double = 0
+    private var sumSnareSq: Double = 0
     private var sumVocalSq: Double = 0
-    private var sumHighSq: Double = 0
 
-    private var prevLowLog: Float = 0
-    private var prevHighLog: Float = 0
+    private var prevKickLog: Float = 0
+    private var prev2KickLog: Float = 0
+    private var prevSnareLog: Float = 0
+    private var prev2SnareLog: Float = 0
     private var prevVocalLog: Float = 0
-    private var onsetMean: Float = 0.02
-    private var onsetDev: Float = 0.02
 
-    private var beatPeriod: Float = 50
-    private var beatPhase: Float = 0
-    private var tempoConfidence: Float = 0
-    private var recentPeakOnset: Float = 0
-    private var recentLowPeak: Float = 0
-    private var recentHighPeak: Float = 0
+    private var kickSlow: Float = 0
+    private var snareSlow: Float = 0
+    private var kickMean: Float = 0.02
+    private var kickDev: Float = 0.02
+    private var kickPeakRef: Float = 0.35
+    private var snareMean: Float = 0.02
+    private var snareDev: Float = 0.02
+    private var snarePeakRef: Float = 0.30
+
+    private var pendingKind = 0 // 0 = none, 1 = kick, 2 = snare
+    private var pendingNovelty: Float = 0
+    private var pendingStrength: Float = 0
+    private var pendingMediaSec: Double = 0
+    private var pendingWaitHops = 0
     private var cooldownHops = 0
+    private var lastBeatWasKick = true
 
     private var sustainedSubEnv: Float = 0
     private var subPeak: Float = 0.12
@@ -139,7 +141,10 @@ struct HapticBeatAnalyzer {
     private let subAttackAlpha: Float
     private let subReleaseAlpha: Float
     private let subPeakDecay: Float
+    private let kickSlowAlpha: Float
+    private let snareSlowAlpha: Float
     private let statsAlpha: Float
+    private let peakRefDecay: Float
 
     init(rate: Float) {
         let clamped = max(8_000, rate)
@@ -148,43 +153,54 @@ struct HapticBeatAnalyzer {
         subAttackAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.095))
         subReleaseAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.110))
         subPeakDecay = expf(-1 / (Self.hopRateHz * 2.5))
+        kickSlowAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.11))
+        snareSlowAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.09))
         statsAlpha = 1 - expf(-1 / (Self.hopRateHz * 1.5))
+        peakRefDecay = expf(-1 / (Self.hopRateHz * 2.2))
 
         subLp1.configureLowPass(sampleRate: clamped, freqHz: 85, q: 0.7071)
         subLp2.configureLowPass(sampleRate: clamped, freqHz: 85, q: 0.7071)
-        kickLp.configureLowPass(sampleRate: clamped, freqHz: 110, q: 0.7071)
-        vocalBp.configureBandPass(sampleRate: clamped, freqHz: 950, q: 0.65)
-        highHp.configureHighPass(sampleRate: clamped, freqHz: min(2_800, clamped * 0.35), q: 0.7071)
+        kickHp.configureHighPass(sampleRate: clamped, freqHz: 45, q: 0.7071)
+        kickLp.configureLowPass(sampleRate: clamped, freqHz: 125, q: 0.7071)
+        snareBp.configureBandPass(sampleRate: clamped, freqHz: min(2_300, clamped * 0.35), q: 0.90)
+        vocalBp.configureBandPass(sampleRate: clamped, freqHz: 850, q: 0.70)
     }
 
     mutating func reset() {
         subLp1.reset()
         subLp2.reset()
+        kickHp.reset()
         kickLp.reset()
+        snareBp.reset()
         vocalBp.reset()
-        highHp.reset()
-        for i in onsetHistory.indices { onsetHistory[i] = 0 }
-        historyIndex = 0
-        historyFilled = 0
-        hopCounter = 0
         hopCount = 0
+        prevHopCount = 0
         sumTotalSq = 0
         sumSubSq = 0
         sumKickSq = 0
+        prevSumKickSq = 0
+        sumSnareSq = 0
         sumVocalSq = 0
-        sumHighSq = 0
-        prevLowLog = 0
-        prevHighLog = 0
+        prevKickLog = 0
+        prev2KickLog = 0
+        prevSnareLog = 0
+        prev2SnareLog = 0
         prevVocalLog = 0
-        onsetMean = 0.02
-        onsetDev = 0.02
-        beatPeriod = 50
-        beatPhase = 0
-        tempoConfidence = 0
-        recentPeakOnset = 0
-        recentLowPeak = 0
-        recentHighPeak = 0
+        kickSlow = 0
+        snareSlow = 0
+        kickMean = 0.02
+        kickDev = 0.02
+        kickPeakRef = 0.35
+        snareMean = 0.02
+        snareDev = 0.02
+        snarePeakRef = 0.30
+        pendingKind = 0
+        pendingNovelty = 0
+        pendingStrength = 0
+        pendingMediaSec = 0
+        pendingWaitHops = 0
         cooldownHops = 0
+        lastBeatWasKick = true
         sustainedSubEnv = 0
         subPeak = 0.12
         bassEmitCounter = 0
@@ -230,25 +246,27 @@ struct HapticBeatAnalyzer {
             }
 
             let sub = subLp2.process(subLp1.process(mono))
-            let kick = kickLp.process(mono)
+            let kick = kickLp.process(kickHp.process(mono))
+            let snare = snareBp.process(mono)
             let vocal = vocalBp.process(mono)
-            let high = highHp.process(mono)
 
             sumTotalSq += Double(mono * mono)
             sumSubSq += Double(sub * sub)
             sumKickSq += Double(kick * kick)
+            sumSnareSq += Double(snare * snare)
             sumVocalSq += Double(vocal * vocal)
-            sumHighSq += Double(high * high)
             hopCount += 1
 
             if hopCount >= hopSamples {
                 let hopMediaSec = bufferStartSec + Double(frameIndex) / Double(rate)
                 processHop(mediaSec: hopMediaSec, mode: mode, sens: sens, onBeat: onBeat, onBass: onBass)
+                prevSumKickSq = sumKickSq
+                prevHopCount = hopCount
                 sumTotalSq = 0
                 sumSubSq = 0
                 sumKickSq = 0
+                sumSnareSq = 0
                 sumVocalSq = 0
-                sumHighSq = 0
                 hopCount = 0
             }
         }
@@ -264,121 +282,120 @@ struct HapticBeatAnalyzer {
         let invN = 1.0 / Double(hopCount)
         let totalRms = sqrtf(Float(sumTotalSq * invN))
         let subRms = sqrtf(Float(sumSubSq * invN))
-        let kickRms = sqrtf(Float(sumKickSq * invN))
+        let kickRms = sqrtf(Float((sumKickSq + prevSumKickSq) / Double(hopCount + prevHopCount)))
+        let snareRms = sqrtf(Float(sumSnareSq * invN))
         let vocalRms = sqrtf(Float(sumVocalSq * invN))
-        let highRms = sqrtf(Float(sumHighSq * invN))
 
-        let lowLog = logf(1 + 40 * kickRms)
-        let highLog = logf(1 + 35 * highRms)
+        let kickLog = logf(1 + 35 * kickRms)
+        let snareLog = logf(1 + 35 * snareRms)
         let vocalLog = logf(1 + 30 * vocalRms)
 
-        let lowFlux = max(0, lowLog - prevLowLog)
-        let highFlux = max(0, highLog - prevHighLog)
-        let vocalFlux = max(0, vocalLog - prevVocalLog)
+        let kickRise: Float = kickLog > prevKickLog ? kickLog - min(prevKickLog, prev2KickLog) : 0
+        let snareRise: Float = snareLog > prevSnareLog ? snareLog - min(prevSnareLog, prev2SnareLog) : 0
+        let vocalRise = max(0, vocalLog - prevVocalLog)
 
-        prevLowLog = lowLog
-        prevHighLog = highLog
+        let kickLift = max(0, kickLog - kickSlow)
+        let snareLift = max(0, snareLog - snareSlow)
+
+        let kickNoveltyRaw = min(kickRise, kickLift)
+        let snareNoveltyRaw = min(snareRise, snareLift)
+
+        prev2KickLog = prevKickLog
+        prevKickLog = kickLog
+        prev2SnareLog = prevSnareLog
+        prevSnareLog = snareLog
         prevVocalLog = vocalLog
+        kickSlow += (kickLog - kickSlow) * kickSlowAlpha
+        snareSlow += (snareLog - snareSlow) * snareSlowAlpha
 
-        let vocalDominance = vocalRms / max(0.012, kickRms * 1.4 + highRms * 1.6 + vocalRms)
-        var vocalGate = min(1, max(0.15, 1.30 - vocalDominance * 1.15))
-        if vocalFlux > lowFlux * 1.1, vocalFlux > highFlux * 1.1, vocalDominance > 0.52 {
-            vocalGate *= 0.15
-        }
+        let kickNovelty: Float = (totalRms < 0.022 || kickRms < 0.032 || kickRms < vocalRms * 0.42) ? 0 : kickNoveltyRaw
+        let snareNovelty: Float = (
+            totalRms < 0.022 ||
+                snareRms < 0.022 ||
+                vocalRms > snareRms * 2.5 ||
+                (vocalRms > snareRms * 1.9 && vocalRise >= snareRise * 0.55)
+        ) ? 0 : snareNoveltyRaw
 
-        let percussiveOnset: Float = totalRms < 0.015 ? 0 : (lowFlux * 1.45 + highFlux * 0.95) * vocalGate
+        kickMean += (kickNovelty - kickMean) * statsAlpha
+        kickDev += (abs(kickNovelty - kickMean) - kickDev) * statsAlpha
+        kickPeakRef = max(0.35, max(kickNovelty, kickPeakRef * peakRefDecay))
 
-        onsetMean += (percussiveOnset - onsetMean) * statsAlpha
-        let devSample = abs(percussiveOnset - onsetMean)
-        onsetDev += (devSample - onsetDev) * statsAlpha
-        let adaptiveThreshold = onsetMean + onsetDev * (1.85 - sens * 0.85) + 0.035
+        snareMean += (snareNovelty - snareMean) * statsAlpha
+        snareDev += (abs(snareNovelty - snareMean) - snareDev) * statsAlpha
+        snarePeakRef = max(0.30, max(snareNovelty, snarePeakRef * peakRefDecay))
 
-        onsetHistory[historyIndex] = percussiveOnset
-        historyIndex = (historyIndex + 1) % Self.historyLen
-        if historyFilled < Self.historyLen { historyFilled += 1 }
-        hopCounter += 1
+        let kickStatThresh = kickMean + kickDev * (2.2 - sens * 1.0) + 0.16
+        let kickFloorThresh = kickPeakRef * (0.48 - sens * 0.22)
+        let kickThresh = max(kickStatThresh, kickFloorThresh)
 
-        if hopCounter % Self.tempoUpdateHops == 0, historyFilled >= Self.minTempoHops {
-            updateTempoEstimate()
-        }
+        let snareStatThresh = snareMean + snareDev * (2.4 - sens * 1.0) + 0.18
+        let snareFloorThresh = snarePeakRef * (0.52 - sens * 0.24)
+        let snareThresh = max(snareStatThresh, snareFloorThresh)
 
         if cooldownHops > 0 { cooldownHops -= 1 }
-        if percussiveOnset > recentPeakOnset { recentPeakOnset = percussiveOnset }
-        if lowFlux * vocalGate > recentLowPeak { recentLowPeak = lowFlux * vocalGate }
-        if highFlux * vocalGate > recentHighPeak { recentHighPeak = highFlux * vocalGate }
 
-        let isPeak = percussiveOnset > adaptiveThreshold && totalRms > 0.022
-        beatPhase += 1 / beatPeriod
+        if mode != .bass {
+            let kickHit = kickNovelty > kickThresh
+            let snareHit = snareNovelty > snareThresh
+            let canKick = cooldownHops == 0 || (!lastBeatWasKick && cooldownHops <= 4)
+            let canSnare = cooldownHops == 0
 
-        if isPeak {
-            let nearestBeat = beatPhase.rounded()
-            let err = beatPhase - nearestBeat
-            if tempoConfidence >= 0.25 {
-                if abs(err) < 0.24 {
-                    beatPhase -= err * 0.30
+            let kickStrength: Float
+            if kickHit {
+                let norm = min(1.5, max(0, (kickNovelty - kickMean) / max(0.15, kickThresh)))
+                kickStrength = min(1, max(0.38, 0.44 + norm * 0.42))
+            } else {
+                kickStrength = 0
+            }
+
+            let snareStrength: Float
+            if snareHit {
+                let norm = min(1.5, max(0, (snareNovelty - snareMean) / max(0.15, snareThresh)))
+                snareStrength = min(0.82, max(0.28, 0.32 + norm * 0.36))
+            } else {
+                snareStrength = 0
+            }
+
+            if pendingKind != 0 {
+                if kickHit, canKick, pendingKind == 2 || kickNovelty > pendingNovelty {
+                    pendingKind = 1
+                    pendingNovelty = kickNovelty
+                    pendingStrength = kickStrength
+                    pendingMediaSec = mediaSec
+                    pendingWaitHops = 1
+                } else if pendingKind == 2, snareHit, canSnare, snareNovelty > pendingNovelty {
+                    pendingNovelty = snareNovelty
+                    pendingStrength = snareStrength
+                    pendingMediaSec = mediaSec
+                    pendingWaitHops = 1
+                } else {
+                    pendingWaitHops -= 1
+                    let currentNovelty = pendingKind == 1 ? kickNovelty : snareNovelty
+                    if pendingWaitHops <= 0 || currentNovelty < pendingNovelty * 0.5 {
+                        let isKick = pendingKind == 1
+                        onBeat(pendingMediaSec, pendingStrength, isKick ? 0.24 : 0.76, isKick)
+                        cooldownHops = isKick ? 11 : 10
+                        lastBeatWasKick = isKick
+                        pendingKind = 0
+                    }
                 }
             } else {
-                beatPhase = 0
-            }
-        }
-
-        var beatFired = false
-        if mode != .bass, totalRms > 0.022 {
-            if beatPhase >= 1 {
-                beatPhase -= 1
-                let shouldFire = tempoConfidence >= 0.25 && (
-                    recentPeakOnset > adaptiveThreshold * 0.40 ||
-                        (tempoConfidence > 0.52 && (kickRms + highRms) > 0.032 && vocalDominance < 0.72)
-                )
-                if shouldFire, cooldownHops == 0 {
-                    let isKick = recentLowPeak >= recentHighPeak * 1.10
-                    let norm = min(1.5, max(0, (recentPeakOnset - onsetMean) / max(0.05, adaptiveThreshold)))
-                    let baseStrength = isKick
-                        ? min(1, max(0.35, 0.42 + norm * 0.45))
-                        : min(0.85, max(0.28, 0.32 + norm * 0.38))
-                    onBeat(mediaSec, baseStrength, isKick ? 0.24 : 0.76, isKick)
-                    cooldownHops = 12
-                    beatFired = true
+                if kickHit, canKick {
+                    pendingKind = 1
+                    pendingNovelty = kickNovelty
+                    pendingStrength = kickStrength
+                    pendingMediaSec = mediaSec
+                    pendingWaitHops = 2
+                } else if snareHit, canSnare {
+                    pendingKind = 2
+                    pendingNovelty = snareNovelty
+                    pendingStrength = snareStrength
+                    pendingMediaSec = mediaSec
+                    pendingWaitHops = 2
                 }
-                recentPeakOnset = 0
-                recentLowPeak = 0
-                recentHighPeak = 0
-            } else if tempoConfidence >= 0.25,
-                      cooldownHops == 0,
-                      beatPhase >= 0.24, beatPhase <= 0.76,
-                      percussiveOnset > adaptiveThreshold * (1.75 - sens * 0.60),
-                      vocalDominance < 0.65 {
-                let isKick = lowFlux >= highFlux * 1.15
-                let norm = min(1.4, max(0, (percussiveOnset - onsetMean) / max(0.05, adaptiveThreshold)))
-                let strength = min(0.80, max(0.22, (0.30 + norm * 0.38) * 0.75))
-                onBeat(mediaSec, strength, isKick ? 0.26 : 0.78, isKick)
-                cooldownHops = 14
-                beatFired = true
-            } else if tempoConfidence < 0.25,
-                      cooldownHops == 0,
-                      percussiveOnset > adaptiveThreshold * (1.45 - sens * 0.45),
-                      vocalDominance < 0.65 {
-                let isKick = lowFlux >= highFlux * 1.10
-                let norm = min(1.5, max(0, (percussiveOnset - onsetMean) / max(0.05, adaptiveThreshold)))
-                let strength = min(0.95, max(0.28, 0.36 + norm * 0.42))
-                onBeat(mediaSec, strength, isKick ? 0.24 : 0.76, isKick)
-                cooldownHops = 16
-                beatFired = true
-                recentPeakOnset = 0
-                recentLowPeak = 0
-                recentHighPeak = 0
             }
-        } else if beatPhase >= 1 {
-            beatPhase -= 1
-            recentPeakOnset = 0
-            recentLowPeak = 0
-            recentHighPeak = 0
-        }
-
-        if beatFired {
-            recentPeakOnset = 0
-            recentLowPeak = 0
-            recentHighPeak = 0
+        } else {
+            pendingKind = 0
         }
 
         if mode != .beats {
@@ -396,58 +413,6 @@ struct HapticBeatAnalyzer {
             }
         }
     }
-
-    private mutating func updateTempoEstimate() {
-        let len = historyFilled
-        guard len >= Self.minTempoHops else { return }
-        var energy: Float = 0
-        for i in 0..<len {
-            let v = onsetHistory[i]
-            energy += v * v
-        }
-        if energy < 0.01 {
-            tempoConfidence *= 0.85
-            return
-        }
-
-        var bestLag = 50
-        var bestScore: Float = 0
-        var sumScores: Float = 0
-        var lagCount = 0
-
-        for lag in Self.minLag...Self.maxLag {
-            if lag >= len - 8 { break }
-            var ac: Float = 0
-            let samples = len - lag
-            for i in 0..<samples {
-                let idxA = (historyIndex - 1 - i + Self.historyLen) % Self.historyLen
-                let idxB = (historyIndex - 1 - i - lag + Self.historyLen) % Self.historyLen
-                ac += onsetHistory[idxA] * onsetHistory[idxB]
-            }
-            let normAc = ac / Float(max(1, samples))
-            let diff = (Float(lag) - 52) / 24
-            let prior = expf(-0.5 * diff * diff)
-            let score = normAc * prior
-            sumScores += score
-            lagCount += 1
-            if score > bestScore {
-                bestScore = score
-                bestLag = lag
-            }
-        }
-
-        guard lagCount > 0, sumScores > 1e-6 else {
-            tempoConfidence *= 0.85
-            return
-        }
-        let avgScore = sumScores / Float(lagCount)
-        let rawConf = min(1, max(0, (bestScore / max(1e-6, avgScore) - 1.25) / 1.6))
-        tempoConfidence += (rawConf - tempoConfidence) * 0.35
-        if tempoConfidence > 0.25 {
-            beatPeriod += (Float(bestLag) - beatPeriod) * 0.18
-            beatPeriod = min(Float(Self.maxLag), max(Float(Self.minLag), beatPeriod))
-        }
-    }
 }
 
 final class MusicHaptics {
@@ -455,7 +420,7 @@ final class MusicHaptics {
         CHHapticEngine.capabilitiesForHardware().supportsHaptics
     }
 
-    private static let ringCapacity = 32
+    private static let ringCapacity = 256
 
     private let queue = DispatchQueue(label: "tune.haptics", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -627,7 +592,7 @@ final class MusicHaptics {
     private func startTimer() {
         guard timer == nil else { return }
         let source = DispatchSource.makeTimerSource(queue: queue)
-        source.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
+        source.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(2))
         source.setEventHandler { [weak self] in
             self?.step()
         }
@@ -659,7 +624,7 @@ final class MusicHaptics {
         while beatCount > 0 {
             let mediaSec = beatMediaSec[beatHead]
             let delta = (mediaSec - audibleNow) / rate
-            if delta > 0.35 { break }
+            if delta > 0.15 { break }
             let strength = beatStrengths[beatHead]
             let sharpness = beatSharpness[beatHead]
             let isKick = beatIsKick[beatHead]
@@ -667,7 +632,8 @@ final class MusicHaptics {
             beatCount -= 1
             if delta >= -0.06, mode != .bass {
                 stateLock.unlock()
-                let scheduleTime = delta > 0.005 ? engineNow + delta : CHHapticTimeImmediate
+                let leadDelta = delta - 0.008
+                let scheduleTime = leadDelta > 0.003 ? engineNow + leadDelta : CHHapticTimeImmediate
                 playBeat(engine: engine, strength: strength, sharpness: sharpness, isKick: isKick, atTime: scheduleTime)
                 stateLock.lock()
             }
