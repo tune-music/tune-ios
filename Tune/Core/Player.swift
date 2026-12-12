@@ -1874,7 +1874,7 @@ final class Player: NSObject, ObservableObject {
         if let artwork, artwork.id == track.id {
             info[MPMediaItemPropertyArtwork] = artwork.art
         }
-        if let isrc = resolvedTrackIsrc {
+        if #available(iOS 18.0, *), let isrc = resolvedTrackIsrc {
             info[MPNowPlayingInfoPropertyInternationalStandardRecordingCode] = isrc
         }
         center.nowPlayingInfo = info
