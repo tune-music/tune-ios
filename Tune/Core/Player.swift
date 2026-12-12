@@ -127,7 +127,9 @@ final class Player: NSObject, ObservableObject {
     private var versionTask: Task<Void, Never>?
     private var isrcTask: Task<Void, Never>?
     private var resolvedIsrc: (trackId: String, isrc: String?)?
+    private var systemHapticsPlaying = false
     private var systemHapticsPlayingCode: String?
+    private var recheckedAvailabilityTrackId: String?
     private var systemHapticsStatusToken: (any NSCopying)?
     let progress = PlaybackProgress()
     private var sleepTask: Task<Void, Never>?
@@ -1290,6 +1292,9 @@ final class Player: NSObject, ObservableObject {
         isrcTask?.cancel()
         isrcTask = nil
         resolvedIsrc = nil
+        systemHapticsPlaying = false
+        systemHapticsPlayingCode = nil
+        recheckedAvailabilityTrackId = nil
         appleMusicHapticsTrackAvailable = nil
         appleMusicHapticsResolving = false
         appleMusicHapticsIsrc = nil
@@ -1699,13 +1704,11 @@ final class Player: NSObject, ObservableObject {
             systemHapticsStatusToken = MAMusicHapticsManager.shared.addStatusObserver { [weak self] code, active in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let normalized = TrackISRC.normalize(code) ?? code
-                    self.systemHapticsPlayingCode = active ? normalized : nil
-                    if active, let track = self.current {
-                        let currentCode = self.currentIsrc(for: track)
-                        if currentCode == nil || currentCode == normalized {
-                            self.appleMusicHapticsTrackAvailable = true
-                        }
+                    let normalized = TrackISRC.normalize(code) ?? code.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.systemHapticsPlaying = active
+                    self.systemHapticsPlayingCode = (active && !normalized.isEmpty) ? normalized : nil
+                    if active, self.current != nil {
+                        self.appleMusicHapticsTrackAvailable = true
                     }
                     self.syncSystemHapticsSuppression()
                 }
@@ -1741,6 +1744,12 @@ final class Player: NSObject, ObservableObject {
         if av.timeControlStatus == .playing {
             watchdogRetried = false
             audioEffects.setActiveTimebase(av.currentItem?.timebase)
+            if #available(iOS 18.0, *), appleMusicHapticsActive, let track = current,
+               let code = currentIsrc(for: track), appleMusicHapticsTrackAvailable == nil,
+               !systemHapticsPlaying, isrcTask == nil, recheckedAvailabilityTrackId != track.id {
+                recheckedAvailabilityTrackId = track.id
+                checkCachedAppleHaptic(for: track, cachedIsrc: code)
+            }
         }
         audioEffects.setPlaybackActive(isPlaying && av.timeControlStatus == .playing)
         isBuffering = isPlaying && av.timeControlStatus == .waitingToPlayAtSpecifiedRate
@@ -1846,6 +1855,11 @@ final class Player: NSObject, ObservableObject {
             if now.isFinite { elapsed = max(0, now) }
         }
         let activelyPlaying = isPlaying && av.timeControlStatus == .playing
+        var resolvedTrackIsrc: String? = nil
+        if #available(iOS 18.0, *) {
+            resolvedTrackIsrc = currentIsrc(for: track)
+        }
+        let contentIdentifier = resolvedTrackIsrc.map { "\(track.id):\($0)" } ?? track.id
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.fullTitle,
             MPMediaItemPropertyArtist: track.artists,
@@ -1855,12 +1869,12 @@ final class Player: NSObject, ObservableObject {
             MPNowPlayingInfoPropertyPlaybackRate: activelyPlaying ? av.rate : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: sound.speed,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPNowPlayingInfoPropertyExternalContentIdentifier: track.id,
+            MPNowPlayingInfoPropertyExternalContentIdentifier: contentIdentifier,
         ]
         if let artwork, artwork.id == track.id {
             info[MPMediaItemPropertyArtwork] = artwork.art
         }
-        if #available(iOS 18.0, *), let isrc = currentIsrc(for: track) {
+        if let isrc = resolvedTrackIsrc {
             info[MPNowPlayingInfoPropertyInternationalStandardRecordingCode] = isrc
         }
         center.nowPlayingInfo = info
@@ -1876,6 +1890,9 @@ final class Player: NSObject, ObservableObject {
         guard #available(iOS 18.0, *) else { return }
         isrcTask?.cancel()
         isrcTask = nil
+        systemHapticsPlaying = false
+        systemHapticsPlayingCode = nil
+        recheckedAvailabilityTrackId = nil
         appleMusicHapticsTrackAvailable = nil
         appleMusicHapticsResolving = false
         if let cached = TrackISRC.cached(for: track) {
@@ -1901,7 +1918,7 @@ final class Player: NSObject, ObservableObject {
     private func checkCachedAppleHaptic(for track: Track, cachedIsrc: String) {
         let trackId = track.id
         isrcTask = Task { [weak self] in
-            let available = await Self.checkAppleHapticWithTimeout(isrc: cachedIsrc)
+            let available = await Self.checkAppleHapticWithTimeout(isrc: cachedIsrc, timeoutSeconds: 5.0)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.current?.id == trackId else { return }
@@ -1913,7 +1930,9 @@ final class Player: NSObject, ObservableObject {
                     self.resolveAndPickAppleHapticIsrc(for: track, excludedIsrc: cachedIsrc)
                 } else {
                     self.appleMusicHapticsResolving = false
-                    self.appleMusicHapticsTrackAvailable = nil
+                    if self.appleMusicHapticsTrackAvailable != true {
+                        self.appleMusicHapticsTrackAvailable = self.systemHapticsPlaying ? true : nil
+                    }
                     self.syncSystemHapticsSuppression()
                 }
             }
@@ -1930,13 +1949,49 @@ final class Player: NSObject, ObservableObject {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
             var yandexIsrc: String?
-            if track.isrc == nil, !track.isPrivate, !TuneCatalogID.isSyntheticTrack(track.id), !Connectivity.shared.offline {
+            if excludedIsrc == nil, track.isrc == nil, !track.isPrivate,
+               !TuneCatalogID.isSyntheticTrack(track.id), !Connectivity.shared.offline {
                 yandexIsrc = (try? await API.shared.tracks(ids: [track.id]).first?.isrc) ?? nil
             }
             guard !Task.isCancelled else { return }
-            let rawCandidates = await TrackISRC.resolveCandidates(track, extraDirectIsrc: yandexIsrc)
+
+            let direct = excludedIsrc == nil
+                ? (TrackISRC.normalize(track.isrc) ?? TrackISRC.normalize(yandexIsrc))
+                : nil
+
+            if let direct {
+                TrackISRC.remember(trackId: track.id, isrc: direct)
+                await MainActor.run {
+                    guard let self, self.current?.id == track.id else { return }
+                    self.resolvedIsrc = (track.id, direct)
+                    self.appleMusicHapticsIsrc = direct
+                    self.refreshNowPlaying()
+                    self.syncSystemHapticsSuppression()
+                }
+                let status = await Self.checkAppleHapticWithTimeout(isrc: direct, timeoutSeconds: 5.0)
+                guard !Task.isCancelled else { return }
+                if status == true || status == nil {
+                    await MainActor.run {
+                        guard let self, self.current?.id == track.id else { return }
+                        self.isrcTask = nil
+                        self.appleMusicHapticsResolving = false
+                        if status == true || self.systemHapticsPlaying {
+                            self.appleMusicHapticsTrackAvailable = true
+                            Log.shared.add("haptics: Apple Music Haptics найден (\(direct))")
+                        } else if self.appleMusicHapticsTrackAvailable != true {
+                            self.appleMusicHapticsTrackAvailable = nil
+                            Log.shared.add("haptics: таймаут проверки Apple Music Haptics (\(direct))")
+                        }
+                        self.syncSystemHapticsSuppression()
+                        self.refreshNowPlaying()
+                    }
+                    return
+                }
+            }
+
+            let rawCandidates = await TrackISRC.resolveCandidates(track, extraDirectIsrc: direct)
             guard !Task.isCancelled else { return }
-            let candidates = Array(rawCandidates.filter { $0 != excludedIsrc }.prefix(4))
+            let candidates = Array(rawCandidates.filter { $0 != excludedIsrc && $0 != direct }.prefix(4))
 
             if let primary = candidates.first {
                 await MainActor.run {
@@ -1944,6 +1999,7 @@ final class Player: NSObject, ObservableObject {
                     self.resolvedIsrc = (track.id, primary)
                     self.appleMusicHapticsIsrc = primary
                     self.refreshNowPlaying()
+                    self.syncSystemHapticsSuppression()
                 }
             }
 
@@ -1951,7 +2007,7 @@ final class Player: NSObject, ObservableObject {
             var timedOut = false
             for code in candidates {
                 guard !Task.isCancelled else { return }
-                let status = await Self.checkAppleHapticWithTimeout(isrc: code)
+                let status = await Self.checkAppleHapticWithTimeout(isrc: code, timeoutSeconds: 5.0)
                 if status == true {
                     matchedIsrc = code
                     break
@@ -1962,9 +2018,9 @@ final class Player: NSObject, ObservableObject {
             }
             guard !Task.isCancelled else { return }
 
-            let finalIsrc = matchedIsrc ?? candidates.first ?? excludedIsrc
-            if let matchedIsrc {
-                TrackISRC.remember(trackId: track.id, isrc: matchedIsrc)
+            let finalIsrc = matchedIsrc ?? candidates.first ?? direct ?? excludedIsrc
+            if let cachedCode = matchedIsrc ?? candidates.first {
+                TrackISRC.remember(trackId: track.id, isrc: cachedCode)
             }
             await MainActor.run {
                 guard let self, self.current?.id == track.id else { return }
@@ -1973,10 +2029,15 @@ final class Player: NSObject, ObservableObject {
                 self.resolvedIsrc = (track.id, finalIsrc)
                 self.appleMusicHapticsIsrc = finalIsrc
                 if timedOut && matchedIsrc == nil {
-                    self.appleMusicHapticsTrackAvailable = nil
+                    if self.appleMusicHapticsTrackAvailable != true {
+                        self.appleMusicHapticsTrackAvailable = self.systemHapticsPlaying ? true : nil
+                    }
                     Log.shared.add("haptics: таймаут проверки Apple Music Haptics (\(finalIsrc ?? "нет"))")
                 } else {
-                    self.appleMusicHapticsTrackAvailable = matchedIsrc != nil
+                    let available = matchedIsrc != nil || self.systemHapticsPlaying
+                    if self.appleMusicHapticsTrackAvailable != true || available {
+                        self.appleMusicHapticsTrackAvailable = available
+                    }
                     if let matchedIsrc {
                         Log.shared.add("haptics: Apple Music Haptics найден (\(matchedIsrc))")
                     } else {
@@ -1996,9 +2057,15 @@ final class Player: NSObject, ObservableObject {
         if track.isrc == nil, !TuneCatalogID.isSyntheticTrack(track.id) {
             yandexIsrc = (try? await API.shared.tracks(ids: [track.id]).first?.isrc) ?? nil
         }
-        let candidates = await TrackISRC.resolveCandidates(track, extraDirectIsrc: yandexIsrc)
-        for code in candidates.prefix(4) {
-            let status = await checkAppleHapticWithTimeout(isrc: code)
+        let direct = TrackISRC.normalize(track.isrc) ?? TrackISRC.normalize(yandexIsrc)
+        if let direct {
+            TrackISRC.remember(trackId: track.id, isrc: direct)
+            let status = await checkAppleHapticWithTimeout(isrc: direct, timeoutSeconds: 5.0)
+            if status == true || status == nil { return }
+        }
+        let candidates = await TrackISRC.resolveCandidates(track, extraDirectIsrc: direct)
+        for code in candidates.filter({ $0 != direct }).prefix(4) {
+            let status = await checkAppleHapticWithTimeout(isrc: code, timeoutSeconds: 5.0)
             if status == true {
                 TrackISRC.remember(trackId: track.id, isrc: code)
                 return
@@ -2006,13 +2073,13 @@ final class Player: NSObject, ObservableObject {
                 break
             }
         }
-        if let fallback = candidates.first {
+        if direct == nil, let fallback = candidates.first {
             TrackISRC.remember(trackId: track.id, isrc: fallback)
         }
     }
 
     @available(iOS 18.0, *)
-    private nonisolated static func checkAppleHapticWithTimeout(isrc: String, timeoutSeconds: Double = 2.5) async -> Bool? {
+    private nonisolated static func checkAppleHapticWithTimeout(isrc: String, timeoutSeconds: Double = 5.0) async -> Bool? {
         await withCheckedContinuation { continuation in
             let lock = NSLock()
             var finished = false
@@ -2037,8 +2104,12 @@ final class Player: NSObject, ObservableObject {
 
     private func syncSystemHapticsSuppression() {
         let currentCode = current.flatMap(currentIsrc(for:))
-        let systemHandling = appleMusicHapticsActive &&
-            (appleMusicHapticsResolving || appleMusicHapticsTrackAvailable == true || (currentCode != nil && systemHapticsPlayingCode == currentCode))
+        let systemHandling = appleMusicHapticsActive && (
+            systemHapticsPlaying ||
+            appleMusicHapticsResolving ||
+            appleMusicHapticsTrackAvailable == true ||
+            (appleMusicHapticsTrackAvailable == nil && currentCode != nil)
+        )
         audioEffects.setSuppressedBySystem(systemHandling)
     }
 

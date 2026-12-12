@@ -87,12 +87,8 @@ enum TrackISRC {
         let queryArtist = primaryArtist.isEmpty ? allArtists : primaryArtist
         guard !title.isEmpty, !queryArtist.isEmpty else { return candidates }
 
-        if candidates.isEmpty {
-            lock.lock()
-            ensureLoadedLocked()
-            let alreadyMissed = sessionMisses.contains(track.id)
-            lock.unlock()
-            if alreadyMissed { return [] }
+        if candidates.isEmpty, isSessionMiss(track.id) {
+            return []
         }
 
         let durationSec = max(0, Int((Double(track.durationMs) / 1000.0).rounded()))
@@ -116,9 +112,7 @@ enum TrackISRC {
         for code in dz.codes { appendUnique(code) }
 
         if candidates.isEmpty && (mb.responded200 || dz.responded200) {
-            lock.lock()
-            sessionMisses.insert(track.id)
-            lock.unlock()
+            markSessionMiss(track.id)
         } else if let first = candidates.first, track.isrc == nil, extraDirectIsrc == nil, cached(for: track) == nil {
             store(trackId: track.id, isrc: first)
         }
@@ -271,15 +265,33 @@ enum TrackISRC {
     }
 
     private static func waitMusicBrainzSlot() async {
+        let delayNs = reserveMusicBrainzDelayNs()
+        if delayNs > 0 {
+            try? await Task.sleep(nanoseconds: delayNs)
+        }
+    }
+
+    private static func isSessionMiss(_ trackId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureLoadedLocked()
+        return sessionMisses.contains(trackId)
+    }
+
+    private static func markSessionMiss(_ trackId: String) {
+        lock.lock()
+        sessionMisses.insert(trackId)
+        lock.unlock()
+    }
+
+    private static func reserveMusicBrainzDelayNs() -> UInt64 {
         let step: UInt64 = 1_100_000_000
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         let scheduled = max(now, nextMusicBrainzNs)
         nextMusicBrainzNs = scheduled + step
         lock.unlock()
-        if scheduled > now {
-            try? await Task.sleep(nanoseconds: scheduled - now)
-        }
+        return scheduled > now ? (scheduled - now) : 0
     }
 
     private static func fetch(_ request: URLRequest, using urlSession: URLSession) async -> (data: Data?, status: Int) {
