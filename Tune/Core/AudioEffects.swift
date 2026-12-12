@@ -212,6 +212,10 @@ final class AudioEffects {
         haptics.setForeground(foreground)
     }
 
+    func setSuppressedBySystem(_ suppressed: Bool) {
+        haptics.setSuppressedBySystem(suppressed)
+    }
+
     func flushHaptics() {
         haptics.flush()
     }
@@ -227,8 +231,8 @@ final class AudioEffects {
         haptics.publishBeatFromAudioThread(mediaTime: mediaTime, strength: strength, sharpness: sharpness, isKick: isKick)
     }
 
-    fileprivate func publishBass(mediaTime: Double, bassLevel: Float) {
-        haptics.publishBassFromAudioThread(mediaTime: mediaTime, bassLevel: bassLevel)
+    fileprivate func publishTexture(mediaTime: Double, level: Float, sharpness: Float) {
+        haptics.publishTextureFromAudioThread(mediaTime: mediaTime, level: level, sharpness: sharpness)
     }
 
     private func snapshot() -> SoundSettings? {
@@ -661,8 +665,8 @@ final class AudioEffects {
                     onBeat: { mediaTime, strength, sharpness, isKick in
                         effects.publishBeat(mediaTime: mediaTime, strength: strength, sharpness: sharpness, isKick: isKick)
                     },
-                    onBass: { mediaTime, bassLevel in
-                        effects.publishBass(mediaTime: mediaTime, bassLevel: bassLevel)
+                    onTexture: { mediaTime, level, sharpness in
+                        effects.publishTexture(mediaTime: mediaTime, level: level, sharpness: sharpness)
                     }
                 )
                 hapticAnalyzer = analyzer

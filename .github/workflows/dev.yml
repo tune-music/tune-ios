@@ -38,6 +38,9 @@ jobs:
           xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -swift-version 5 -parse-as-library \
             Tune/Core/Models.swift Tune/Core/Storage.swift Tune/Core/ExternalLyrics.swift Tune/Core/CatalogCore.swift Tests/CatalogTests.swift -o catalog-tests
           ./catalog-tests
+          xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -swift-version 5 -parse-as-library \
+            Tune/Core/Models.swift Tune/Core/TrackISRC.swift Tests/TrackISRCTests.swift -o isrc-tests
+          ./isrc-tests
       - name: Build Tune Dev
         run: |
           set -o pipefail
@@ -70,6 +73,7 @@ jobs:
           assert main['CFBundleDisplayName'] == 'Tune Dev'
           assert main['CFBundleURLTypes'][0]['CFBundleURLSchemes'] == ['tune-dev']
           assert main['TuneDevSourceURL'] == base + '/altstore-dev.json'
+          assert main['MusicHapticsSupported'] is True
           assert main['CFBundleVersion'] == extension['CFBundleVersion'] == run
           assert main['CFBundleShortVersionString'] == extension['CFBundleShortVersionString'] == f'0.1.{run}'
 

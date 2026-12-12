@@ -19,8 +19,8 @@ enum HapticMode: Int, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .combo: return "Чёткие отстукивания в такт ритму и мягкая волна на глубоком басе."
-        case .beats: return "Чёткие удары под бочку и рабочий барабан без реакции на бас и вокал."
+        case .combo: return "Живая тактильная текстура ударных с акцентами и плавная волна глубокого баса."
+        case .beats: return "Плавная тактильная текстура барабанов с чёткими акцентами без реакции на вокал и гитары."
         case .bass: return "Плавная тактильная волна только на низких частотах без реакции на вокал."
         }
     }
@@ -87,10 +87,11 @@ private struct BiquadFilter {
     }
 }
 
-/// 100 Гц 23-полосный Log-SuperFlux детектор ударности с мягким темповым окном и контуром глубокого баса без аллокаций памяти.
+/// 100 Гц 23-полосный причинный HPSS + Log-SuperFlux детектор ударности с непрерывной текстурой и контуром баса без аллокаций памяти.
 struct HapticBeatAnalyzer {
     private static let hopRateHz: Float = 100
-    private static let bassEmitHops = 3
+    private static let textureEmitHops = 2
+    private static let hWin = 13
     private static let fftSize = 1_024
     private static let fftMask = fftSize - 1
     private static let fftHalf = fftSize / 2
@@ -132,7 +133,11 @@ struct HapticBeatAnalyzer {
     private var bandLog = [Float](repeating: 0, count: numBands)
     private var prevBandLog1 = [Float](repeating: 0, count: numBands)
     private var prevBandLog2 = [Float](repeating: 0, count: numBands)
-    private var slowBandLog = [Float](repeating: 0, count: numBands)
+    private var bandHist = [Float](repeating: 0, count: numBands * hWin)
+    private var bandMed = [Float](repeating: 0, count: numBands)
+    private var medianScratch = [Float](repeating: 0, count: hWin)
+    private var bandHistIdx = 0
+    private var bandHistFilled = 0
     private var bandFlux = [Float](repeating: 0, count: numBands)
 
     private var onsetHistory = [Float](repeating: 0, count: onsetHistoryLen)
@@ -166,12 +171,19 @@ struct HapticBeatAnalyzer {
 
     private var sustainedSubEnv: Float = 0
     private var subPeak: Float = 0.12
-    private var bassEmitCounter = 0
+    private var kickTexEnv: Float = 0
+    private var snareTexEnv: Float = 0
+    private var texPeakRef: Float = 0.30
+    private var texSharpSmooth: Float = 0.22
+    private var textureEmitCounter = 0
 
     private let subAttackAlpha: Float
     private let subReleaseAlpha: Float
     private let subPeakDecay: Float
-    private let bandSlowAlpha: Float
+    private let kickTexDecay: Float
+    private let snareTexDecay: Float
+    private let texPeakDecay: Float
+    private let texSharpAlpha: Float
     private let statsAlpha: Float
     private let peakRefDecay: Float
 
@@ -184,7 +196,10 @@ struct HapticBeatAnalyzer {
         subAttackAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.095))
         subReleaseAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.110))
         subPeakDecay = expf(-1 / (Self.hopRateHz * 2.5))
-        bandSlowAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.12))
+        kickTexDecay = expf(-1 / (Self.hopRateHz * 0.080))
+        snareTexDecay = expf(-1 / (Self.hopRateHz * 0.055))
+        texPeakDecay = expf(-1 / (Self.hopRateHz * 2.4))
+        texSharpAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.024))
         statsAlpha = 1 - expf(-1 / (Self.hopRateHz * 1.5))
         peakRefDecay = expf(-1 / (Self.hopRateHz * 2.6))
 
@@ -239,8 +254,12 @@ struct HapticBeatAnalyzer {
         for i in 0..<Self.numBands {
             prevBandLog1[i] = 0
             prevBandLog2[i] = 0
-            slowBandLog[i] = 0
+            bandMed[i] = 0
         }
+        for i in bandHist.indices { bandHist[i] = 0 }
+        for i in medianScratch.indices { medianScratch[i] = 0 }
+        bandHistIdx = 0
+        bandHistFilled = 0
         for i in onsetHistory.indices { onsetHistory[i] = 0 }
         historyIndex = 0
         historyFilled = 0
@@ -267,7 +286,11 @@ struct HapticBeatAnalyzer {
         lastBeatWasKick = true
         sustainedSubEnv = 0
         subPeak = 0.12
-        bassEmitCounter = 0
+        kickTexEnv = 0
+        snareTexEnv = 0
+        texPeakRef = 0.30
+        texSharpSmooth = 0.22
+        textureEmitCounter = 0
     }
 
     mutating func analyze(
@@ -277,7 +300,7 @@ struct HapticBeatAnalyzer {
         mode: HapticMode,
         sensitivity: Float,
         onBeat: (Double, Float, Float, Bool) -> Void,
-        onBass: (Double, Float) -> Void
+        onTexture: (Double, Float, Float) -> Void
     ) {
         let buffers = UnsafeMutableAudioBufferListPointer(list)
         guard let first = buffers.first, first.mNumberChannels > 0, let raw = first.mData else { return }
@@ -322,7 +345,7 @@ struct HapticBeatAnalyzer {
 
             if hopCount >= hopSamples {
                 let hopMediaSec = bufferStartSec + Double(frameIndex) / Double(rate)
-                processHop(mediaSec: hopMediaSec, mode: mode, sens: sens, onBeat: onBeat, onBass: onBass)
+                processHop(mediaSec: hopMediaSec, mode: mode, sens: sens, onBeat: onBeat, onTexture: onTexture)
                 sumTotalSq = 0
                 sumSubSq = 0
                 sumVocalSq = 0
@@ -372,15 +395,18 @@ struct HapticBeatAnalyzer {
         mode: HapticMode,
         sens: Float,
         onBeat: (Double, Float, Float, Bool) -> Void,
-        onBass: (Double, Float) -> Void
+        onTexture: (Double, Float, Float) -> Void
     ) {
         let invN = 1.0 / Double(hopCount)
         let totalRms = sqrtf(Float(sumTotalSq * invN))
         let subRms = sqrtf(Float(sumSubSq * invN))
         let vocalBpRms = sqrtf(Float(sumVocalSq * invN))
+        let fftMediaSec = max(0, mediaSec - fftCenterOffsetSec)
+
+        var kickNovelty: Float = 0
+        var snareNovelty: Float = 0
 
         if mode != .bass {
-            let fftMediaSec = max(0, mediaSec - fftCenterOffsetSec)
             computeFft()
 
             let magScale: Float = 2 / Float(Self.fftSize)
@@ -396,27 +422,47 @@ struct HapticBeatAnalyzer {
                 bandLog[b] = logf(1 + 25 * r)
             }
 
+            // Причинный HPSS: временная медиана по 130 мс окну на каждой полосе без аллокаций памяти
+            let hCount = min(Self.hWin, bandHistFilled + 1)
+            for b in 0..<Self.numBands {
+                let base = b * Self.hWin
+                bandHist[base + bandHistIdx] = bandLog[b]
+                for k in 0..<hCount {
+                    let v = bandHist[base + k]
+                    var p = k
+                    while p > 0 && medianScratch[p - 1] > v {
+                        medianScratch[p] = medianScratch[p - 1]
+                        p -= 1
+                    }
+                    medianScratch[p] = v
+                }
+                bandMed[b] = medianScratch[hCount >> 1]
+            }
+            bandHistIdx = (bandHistIdx + 1) % Self.hWin
+            if bandHistFilled < Self.hWin { bandHistFilled += 1 }
+
             for b in 0..<Self.numBands {
                 let b0 = max(0, b - 1)
                 let b1 = min(Self.numBands - 1, b + 1)
-                var ref: Float = 0
+                var refShort: Float = 0
+                var refHarm: Float = 0
                 for nb in b0...b1 {
                     let p1 = prevBandLog1[nb]
                     let p2 = prevBandLog2[nb]
-                    if p1 > ref { ref = p1 }
-                    if p2 > ref { ref = p2 }
+                    let hm = bandMed[nb]
+                    if p1 > refShort { refShort = p1 }
+                    if p2 > refShort { refShort = p2 }
+                    if hm > refHarm { refHarm = hm }
                 }
                 let cur = bandLog[b]
-                let rise = max(0, cur - ref)
-                let lift = max(0, cur - slowBandLog[b])
+                let rise = max(0, cur - refShort)
+                let lift = max(0, cur - refHarm * 1.03)
                 bandFlux[b] = min(rise, lift)
             }
 
             for b in 0..<Self.numBands {
-                let cur = bandLog[b]
                 prevBandLog2[b] = prevBandLog1[b]
-                prevBandLog1[b] = cur
-                slowBandLog[b] += (cur - slowBandLog[b]) * bandSlowAlpha
+                prevBandLog1[b] = bandLog[b]
             }
 
             var kickSq: Float = 0
@@ -476,7 +522,6 @@ struct HapticBeatAnalyzer {
             let snareTop3 = (t1 + t2 + t3) / 3
             let snareBodyFlux = max(bandFlux[3], bandFlux[4])
 
-            let kickNovelty: Float
             if totalRms < 0.022 ||
                 kickRms < 0.035 ||
                 kickRms < vocalRms * 0.38 ||
@@ -487,7 +532,6 @@ struct HapticBeatAnalyzer {
                 kickNovelty = kickFlux
             }
 
-            let snareNovelty: Float
             if totalRms < 0.022 ||
                 snareRms < 0.026 ||
                 (hiHatRms > snareRms * 1.25 && snareBodyRms < snareRms * 0.50) {
@@ -608,20 +652,57 @@ struct HapticBeatAnalyzer {
             }
         } else {
             pendingKind = 0
+            kickTexEnv = 0
+            snareTexEnv = 0
         }
 
+        var percTexLevel: Float = 0
+        if mode != .bass {
+            kickTexEnv = max(kickTexEnv * kickTexDecay, kickNovelty * 1.10)
+            snareTexEnv = max(snareTexEnv * snareTexDecay, snareNovelty * 2.15)
+            let instTex = sqrtf(kickTexEnv * kickTexEnv + snareTexEnv * snareTexEnv)
+            texPeakRef = max(0.30, max(instTex, texPeakRef * texPeakDecay))
+            let rawNorm = min(1, max(0, instTex / max(0.28, texPeakRef * 0.82)))
+            let gate = 0.14 - sens * 0.06
+            percTexLevel = rawNorm <= gate ? 0 : powf((rawNorm - gate) / (1 - gate), 0.76)
+            if kickTexEnv + snareTexEnv > 0.02 {
+                let targetSharp = min(0.88, max(0.10, (0.14 * kickTexEnv + 0.82 * snareTexEnv) / (kickTexEnv + snareTexEnv)))
+                texSharpSmooth += (targetSharp - texSharpSmooth) * texSharpAlpha
+            }
+        }
+
+        var bassLevel: Float = 0
         if mode != .beats {
             let targetSub: Float = (subRms < 0.028 || subRms < vocalBpRms * 0.22) ? 0 : subRms
             let envAlpha = targetSub > sustainedSubEnv ? subAttackAlpha : subReleaseAlpha
             sustainedSubEnv += (targetSub - sustainedSubEnv) * envAlpha
             subPeak = max(0.12, max(targetSub, subPeak * subPeakDecay))
+            let norm = min(1, max(0, (sustainedSubEnv - 0.022) / max(0.08, subPeak * 0.65)))
+            bassLevel = min(1, max(0, powf(norm, 1.3) * (0.75 + 0.35 * sens)))
+        }
 
-            bassEmitCounter += 1
-            if bassEmitCounter >= Self.bassEmitHops {
-                bassEmitCounter = 0
-                let norm = min(1, max(0, (sustainedSubEnv - 0.022) / max(0.08, subPeak * 0.65)))
-                let bassLevel = min(1, max(0, powf(norm, 1.3) * (0.75 + 0.35 * sens)))
-                onBass(mediaSec, bassLevel)
+        textureEmitCounter += 1
+        if textureEmitCounter >= Self.textureEmitHops {
+            textureEmitCounter = 0
+            switch mode {
+            case .bass:
+                let sharp = min(0.22, max(0.08, 0.10 + bassLevel * 0.08))
+                onTexture(mediaSec, bassLevel, sharp)
+            case .beats:
+                onTexture(fftMediaSec, percTexLevel, texSharpSmooth)
+            case .combo:
+                let bassPart = bassLevel * 0.62
+                let percPart = percTexLevel * 0.95
+                let hi = max(bassPart, percPart)
+                let lo = min(bassPart, percPart)
+                let combinedLevel = min(1, max(0, hi + lo * 0.25))
+                let combinedSharp: Float
+                if bassPart + percPart > 0.005 {
+                    combinedSharp = min(0.88, max(0.08, (bassPart * 0.10 + percPart * texSharpSmooth) / (bassPart + percPart)))
+                } else {
+                    combinedSharp = 0.12
+                }
+                onTexture(fftMediaSec, combinedLevel, combinedSharp)
             }
         }
     }
@@ -694,19 +775,22 @@ final class MusicHaptics {
     private var beatHead = 0
     private var beatCount = 0
 
-    private var bassMediaSec = [Double](repeating: 0, count: ringCapacity)
-    private var bassLevels = [Float](repeating: 0, count: ringCapacity)
-    private var bassHead = 0
-    private var bassCount = 0
+    private var texMediaSec = [Double](repeating: 0, count: ringCapacity)
+    private var texLevels = [Float](repeating: 0, count: ringCapacity)
+    private var texSharpness = [Float](repeating: 0, count: ringCapacity)
+    private var texHead = 0
+    private var texCount = 0
 
     private var activeTimebase: CMTimebase?
-    private var currentBassLevel: Float = 0
+    private var currentTexLevel: Float = 0
+    private var currentTexSharpness: Float = 0.20
 
     private var enabled = false
     private var mode: HapticMode = .combo
     private var intensity: Float = 0.65
     private var playing = false
     private var foreground = true
+    private var suppressedBySystem = false
 
     private var engine: CHHapticEngine?
     private var engineRunning = false
@@ -731,18 +815,19 @@ final class MusicHaptics {
         stateLock.unlock()
     }
 
-    func publishBassFromAudioThread(mediaTime: Double, bassLevel: Float) {
+    func publishTextureFromAudioThread(mediaTime: Double, level: Float, sharpness: Float) {
         guard stateLock.try() else { return }
         let tail: Int
-        if bassCount < Self.ringCapacity {
-            tail = (bassHead + bassCount) % Self.ringCapacity
-            bassCount += 1
+        if texCount < Self.ringCapacity {
+            tail = (texHead + texCount) % Self.ringCapacity
+            texCount += 1
         } else {
-            tail = bassHead
-            bassHead = (bassHead + 1) % Self.ringCapacity
+            tail = texHead
+            texHead = (texHead + 1) % Self.ringCapacity
         }
-        bassMediaSec[tail] = mediaTime
-        bassLevels[tail] = bassLevel
+        texMediaSec[tail] = mediaTime
+        texLevels[tail] = level
+        texSharpness[tail] = sharpness
         stateLock.unlock()
     }
 
@@ -779,22 +864,32 @@ final class MusicHaptics {
         }
     }
 
+    func setSuppressedBySystem(_ suppressed: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.suppressedBySystem != suppressed else { return }
+            self.suppressedBySystem = suppressed
+            self.syncLifecycle()
+        }
+    }
+
     func flush() {
         clearPendingState()
         queue.async { [weak self] in
-            self?.currentBassLevel = 0
+            self?.currentTexLevel = 0
+            self?.currentTexSharpness = 0.20
             self?.silenceContinuous()
         }
     }
 
     private func syncLifecycle() {
-        let active = enabled && playing && foreground && Self.isSupported
+        let active = enabled && playing && foreground && !suppressedBySystem && Self.isSupported
         if active {
             ensureEngine()
             startTimer()
         } else {
             stopTimer()
-            currentBassLevel = 0
+            currentTexLevel = 0
+            currentTexSharpness = 0.20
             silenceContinuous()
             stopEngine()
             clearPendingState()
@@ -805,8 +900,8 @@ final class MusicHaptics {
         stateLock.lock()
         beatHead = 0
         beatCount = 0
-        bassHead = 0
-        bassCount = 0
+        texHead = 0
+        texCount = 0
         stateLock.unlock()
     }
 
@@ -868,7 +963,7 @@ final class MusicHaptics {
     }
 
     private func step() {
-        guard enabled, playing, foreground, Self.isSupported else { return }
+        guard enabled, playing, foreground, !suppressedBySystem, Self.isSupported else { return }
         ensureEngine()
         guard let engine, engineRunning, let timebase = activeTimebase else { return }
 
@@ -901,29 +996,26 @@ final class MusicHaptics {
             }
         }
 
-        while bassCount > 0 {
-            let mediaSec = bassMediaSec[bassHead]
+        while texCount > 0 {
+            let mediaSec = texMediaSec[texHead]
             if mediaSec > audibleNow + 0.02 { break }
-            currentBassLevel = bassLevels[bassHead]
-            bassHead = (bassHead + 1) % Self.ringCapacity
-            bassCount -= 1
+            currentTexLevel = texLevels[texHead]
+            currentTexSharpness = texSharpness[texHead]
+            texHead = (texHead + 1) % Self.ringCapacity
+            texCount -= 1
         }
         stateLock.unlock()
 
-        if mode == .beats {
-            silenceContinuous()
-            return
-        }
-
-        if currentBassLevel > 0.18 {
-            updateContinuous(engine: engine, bassLevel: currentBassLevel)
+        let minTexLevel: Float = mode == .bass ? 0.18 : 0.06
+        if currentTexLevel > minTexLevel {
+            updateContinuous(engine: engine, level: currentTexLevel, sharpness: currentTexSharpness)
         } else {
             silenceContinuous()
         }
     }
 
     private func playBeat(engine: CHHapticEngine, strength: Float, sharpness: Float, isKick: Bool, atTime: TimeInterval) {
-        let baseScale = isKick ? strength : strength * 0.85
+        let baseScale = isKick ? strength * 0.88 : strength * 0.78
         let scaled = min(1, max(0.1, baseScale * intensity))
         let event = CHHapticEvent(
             eventType: .hapticTransient,
@@ -942,13 +1034,13 @@ final class MusicHaptics {
         }
     }
 
-    private func updateContinuous(engine: CHHapticEngine, bassLevel: Float) {
+    private func updateContinuous(engine: CHHapticEngine, level: Float, sharpness: Float) {
         if continuousPlayer == nil {
             let event = CHHapticEvent(
                 eventType: .hapticContinuous,
                 parameters: [
                     CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.12),
+                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
                 ],
                 relativeTime: 0,
                 duration: 30
@@ -969,9 +1061,14 @@ final class MusicHaptics {
                 try player.start(atTime: CHHapticTimeImmediate)
                 continuousStarted = true
             }
-            let scale: Float = mode == .combo ? 0.50 : 0.85
-            let controlIntensity = min(1, max(0, bassLevel * intensity * scale))
-            let controlSharpness = min(1, max(-1, bassLevel * 0.12 - 0.10))
+            let scale: Float
+            switch mode {
+            case .bass: scale = 0.85
+            case .beats: scale = 0.78
+            case .combo: scale = 0.72
+            }
+            let controlIntensity = min(1, max(0, level * intensity * scale))
+            let controlSharpness = min(1, max(0, sharpness))
             try player.sendParameters([
                 CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: controlIntensity, relativeTime: 0),
                 CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: controlSharpness, relativeTime: 0),
@@ -984,7 +1081,7 @@ final class MusicHaptics {
     private func silenceContinuous() {
         guard let player = continuousPlayer, continuousStarted else { return }
         do {
-            if mode == .beats || !enabled || !playing || !foreground {
+            if !enabled || !playing || !foreground || suppressedBySystem {
                 try player.stop(atTime: CHHapticTimeImmediate)
                 continuousStarted = false
             } else {

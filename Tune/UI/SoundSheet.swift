@@ -36,6 +36,16 @@ struct SoundSheet: View {
                     }
                 }
                 Section {
+                    if #available(iOS 18.0, *), MusicHaptics.isSupported {
+                        HStack {
+                            Label("Apple Music Haptics", systemImage: "apple.haptics.and.music.note")
+                                .foregroundStyle(player.appleMusicHapticsActive ? Theme.accentText : .primary)
+                            Spacer()
+                            Text(appleHapticsStatus)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle("Вибрация в ритм", isOn: Binding(get: { MusicHaptics.isSupported && player.sound.hapticsEnabled }, set: { enabled in
                         var setting = player.sound
                         setting.hapticsEnabled = enabled
@@ -46,11 +56,7 @@ struct SoundSheet: View {
                         hapticsControls
                     }
                 } footer: {
-                    if !MusicHaptics.isSupported {
-                        Text("На этом устройстве вибрация не поддерживается.")
-                    } else if player.sound.hapticsEnabled {
-                        Text("\(player.sound.hapticsMode.description) Работает при открытом приложении.")
-                    }
+                    hapticsFooter
                 }
                 Section {
                     Toggle("Эквалайзер", isOn: Binding(get: { player.sound.eqEnabled }, set: { enabled in
@@ -266,6 +272,35 @@ struct SoundSheet: View {
                     player.updateSound(setting)
                 }
             )
+        }
+    }
+
+    private var appleHapticsStatus: String {
+        guard player.appleMusicHapticsActive else { return "Выкл." }
+        if player.appleMusicHapticsResolving { return "Поиск…" }
+        if player.appleMusicHapticsTrackAvailable == true { return "Активно" }
+        if player.appleMusicHapticsTrackAvailable == false { return "Нет дорожки" }
+        return "Включено"
+    }
+
+    @ViewBuilder
+    private var hapticsFooter: some View {
+        if !MusicHaptics.isSupported {
+            Text("На этом устройстве вибрация не поддерживается.")
+        } else if #available(iOS 18.0, *) {
+            if player.appleMusicHapticsActive {
+                if player.sound.hapticsEnabled {
+                    Text("Apple Music Haptics работает даже в фоне и на экране блокировки. Когда у трека нет системной дорожки, автоматически включается: \(player.sound.hapticsMode.description)")
+                } else {
+                    Text("Apple Music Haptics включён в системе и работает в фоне. Для остальных треков можно дополнительно включить встроенную вибрацию.")
+                }
+            } else if player.sound.hapticsEnabled {
+                Text("\(player.sound.hapticsMode.description) Встроенный движок работает при открытом приложении. Для вибрации в фоне включите «Тактильные сигналы музыки» в Настройках iOS → Универсальный доступ.")
+            } else {
+                Text("Для работы в фоне на iOS 18+ включите «Тактильные сигналы музыки» в Настройках iOS → Универсальный доступ.")
+            }
+        } else if player.sound.hapticsEnabled {
+            Text("\(player.sound.hapticsMode.description) Работает при открытом приложении.")
         }
     }
 

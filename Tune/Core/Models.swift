@@ -218,6 +218,8 @@ struct Track: Codable, Hashable, Identifiable {
     var similarArtists: [String]? = nil
     /// Тип элемента в Яндекс Музыке ("music", "podcast_episode", "audiobook_chapter", ...).
     var mediaType: String? = nil
+    /// Код ISRC записи (если отдан API или найден в фоне для Apple Music Haptics).
+    var isrc: String? = nil
 
     var isCatalog: Bool { catalog == true }
 

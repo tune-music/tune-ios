@@ -183,7 +183,8 @@ final class API {
             year: year,
             language: language,
             similarArtists: similarArtists.isEmpty ? nil : similarArtists,
-            mediaType: value["type"].string)
+            mediaType: value["type"].string,
+            isrc: TrackISRC.normalize(value["isrc"].string))
     }
 
     private static func parsePlaylist(_ value: JSON, owner: String) -> Playlist? {
