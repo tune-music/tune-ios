@@ -8,11 +8,20 @@ enum TrackISRC {
     private static var loaded = false
     private static var memoryCache: [String: String] = [:]
     private static var sessionMisses = Set<String>()
+    private static var nextMusicBrainzNs: UInt64 = 0
 
-    private static let session: URLSession = {
+    private static let deezerSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 4.5
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
+    private static let mbSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 7
+        config.timeoutIntervalForResource = 8
         config.httpShouldSetCookies = false
         return URLSession(configuration: config)
     }()
@@ -45,48 +54,87 @@ enum TrackISRC {
         return hit
     }
 
+    static func remember(trackId: String, isrc: String) {
+        guard let normalized = normalize(isrc) else { return }
+        store(trackId: trackId, isrc: normalized)
+    }
+
     static func resolve(_ track: Track) async -> String? {
-        if let hit = cached(for: track) { return hit }
-        guard !track.isPrivate else { return nil }
-        if let type = track.mediaType, type != "music" { return nil }
+        await resolveCandidates(track).first
+    }
+
+    /// Возвращает до 6 кандидатов ISRC (сначала прямой код Яндекса и кэш, затем MusicBrainz и Deezer).
+    static func resolveCandidates(_ track: Track, extraDirectIsrc: String? = nil) async -> [String] {
+        var candidates: [String] = []
+        func appendUnique(_ raw: String?) {
+            guard let code = normalize(raw), !candidates.contains(code), candidates.count < 6 else { return }
+            candidates.append(code)
+        }
+
+        appendUnique(track.isrc)
+        appendUnique(extraDirectIsrc)
+        appendUnique(cached(for: track))
+
+        guard !track.isPrivate else { return candidates }
+        if let type = track.mediaType, type != "music" { return candidates }
+        if candidates.count >= 6 { return candidates }
 
         let title = track.fullTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortTitle = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let primaryArtist = (track.artistList.first?.name ?? track.artists)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let allArtists = track.artists.trimmingCharacters(in: .whitespacesAndNewlines)
         let queryArtist = primaryArtist.isEmpty ? allArtists : primaryArtist
-        guard !title.isEmpty, !queryArtist.isEmpty else { return nil }
+        guard !title.isEmpty, !queryArtist.isEmpty else { return candidates }
 
-        lock.lock()
-        ensureLoadedLocked()
-        let alreadyMissed = sessionMisses.contains(track.id)
-        lock.unlock()
-        if alreadyMissed { return nil }
+        if candidates.isEmpty {
+            lock.lock()
+            ensureLoadedLocked()
+            let alreadyMissed = sessionMisses.contains(track.id)
+            lock.unlock()
+            if alreadyMissed { return [] }
+        }
 
         let durationSec = max(0, Int((Double(track.durationMs) / 1000.0).rounded()))
 
-        if let found = await queryDeezer(title: title, fullArtists: allArtists, queryArtist: queryArtist, durationSec: durationSec) {
-            store(trackId: track.id, isrc: found)
-            return found
-        }
-        if let found = await queryMusicBrainz(title: track.title, fullArtists: allArtists, queryArtist: queryArtist, durationSec: durationSec) {
-            store(trackId: track.id, isrc: found)
-            return found
-        }
+        async let mbResult = queryMusicBrainz(
+            title: shortTitle.isEmpty ? title : shortTitle,
+            fullArtists: allArtists,
+            queryArtist: queryArtist,
+            durationSec: durationSec
+        )
+        async let dzResult = queryDeezer(
+            title: shortTitle.isEmpty ? title : shortTitle,
+            altTitle: title,
+            fullArtists: allArtists,
+            queryArtist: queryArtist,
+            durationSec: durationSec
+        )
 
-        lock.lock()
-        sessionMisses.insert(track.id)
-        lock.unlock()
-        return nil
+        let (mb, dz) = await (mbResult, dzResult)
+        for code in mb.codes { appendUnique(code) }
+        for code in dz.codes { appendUnique(code) }
+
+        if candidates.isEmpty && (mb.responded200 || dz.responded200) {
+            lock.lock()
+            sessionMisses.insert(track.id)
+            lock.unlock()
+        } else if let first = candidates.first, track.isrc == nil, extraDirectIsrc == nil, cached(for: track) == nil {
+            store(trackId: track.id, isrc: first)
+        }
+        return candidates
     }
 
     static func bestDeezerMatch(data: Data, title: String, artist: String, durationSec: Int) -> String? {
+        rankedDeezerMatches(data: data, title: title, artist: artist, durationSec: durationSec).first
+    }
+
+    static func rankedDeezerMatches(data: Data, title: String, artist: String, durationSec: Int) -> [String] {
         let root = JSON.parse(data)
         let items = root["data"].array
-        guard !items.isEmpty else { return nil }
+        guard !items.isEmpty else { return [] }
 
-        var bestCode: String?
-        var bestScore = Int.min
+        var scored: [(score: Int, isrc: String)] = []
         for item in items {
             guard let isrc = normalize(item["isrc"].string) else { continue }
             let candTitle = item["title"].string ?? item["title_short"].string ?? ""
@@ -100,24 +148,28 @@ enum TrackISRC {
                 candArtist: candArtist,
                 candDurationSec: candDuration
             )
-            if score > bestScore {
-                bestScore = score
-                bestCode = isrc
+            if score >= 55 {
+                scored.append((score, isrc))
             }
         }
-        return bestScore >= 60 ? bestCode : nil
+        return deduplicatedSorted(scored)
     }
 
     static func bestMusicBrainzMatch(data: Data, title: String, artist: String, durationSec: Int) -> String? {
+        rankedMusicBrainzMatches(data: data, title: title, artist: artist, durationSec: durationSec).first
+    }
+
+    static func rankedMusicBrainzMatches(data: Data, title: String, artist: String, durationSec: Int) -> [String] {
         let root = JSON.parse(data)
         let recordings = root["recordings"].array
-        guard !recordings.isEmpty else { return nil }
+        guard !recordings.isEmpty else { return [] }
 
-        var bestCode: String?
-        var bestScore = Int.min
+        var scored: [(score: Int, isrc: String)] = []
         for rec in recordings {
-            let isrcs = rec["isrcs"].array.compactMap { normalize($0.string) }
-            guard let isrc = isrcs.first else { continue }
+            let isrcs = rec["isrcs"].array.compactMap { entry in
+                normalize(entry.string ?? entry["id"].string)
+            }
+            guard !isrcs.isEmpty else { continue }
             let candTitle = rec["title"].string ?? ""
             let candArtist = rec["artist-credit"].array.compactMap { $0["name"].string ?? $0["artist"]["name"].string }.joined(separator: " ")
             let candDuration = (rec["length"].int ?? 0) / 1000
@@ -129,51 +181,117 @@ enum TrackISRC {
                 candArtist: candArtist,
                 candDurationSec: candDuration
             )
-            if score > bestScore {
-                bestScore = score
-                bestCode = isrc
+            if score >= 55 {
+                for code in isrcs {
+                    scored.append((score, code))
+                }
             }
         }
-        return bestScore >= 60 ? bestCode : nil
+        return deduplicatedSorted(scored)
     }
 
-    private static func queryDeezer(title: String, fullArtists: String, queryArtist: String, durationSec: Int) async -> String? {
-        let structured = #"artist:"\#(sanitizedQuote(queryArtist))" track:"\#(sanitizedQuote(title))""#
-        let plain = "\(queryArtist) \(title)"
-        for q in [structured, plain] {
-            guard let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                  let url = URL(string: "https://api.deezer.com/search/track?limit=8&q=\(encoded)") else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 5)
+    private static func deduplicatedSorted(_ pairs: [(score: Int, isrc: String)]) -> [String] {
+        let ordered = pairs.sorted { $0.score > $1.score }
+        var out: [String] = []
+        var seen = Set<String>()
+        for entry in ordered where seen.insert(entry.isrc).inserted {
+            out.append(entry.isrc)
+            if out.count >= 6 { break }
+        }
+        return out
+    }
+
+    private static func queryDeezer(
+        title: String,
+        altTitle: String,
+        fullArtists: String,
+        queryArtist: String,
+        durationSec: Int
+    ) async -> (codes: [String], responded200: Bool) {
+        var queries = [
+            #"artist:"\#(sanitizedQuote(queryArtist))" track:"\#(sanitizedQuote(title))""#,
+            "\(queryArtist) \(title)",
+        ]
+        if altTitle != title {
+            queries.append("\(queryArtist) \(altTitle)")
+        }
+        var got200 = false
+        for q in queries {
+            guard var comps = URLComponents(string: "https://api.deezer.com/search/track") else { continue }
+            comps.queryItems = [
+                URLQueryItem(name: "limit", value: "10"),
+                URLQueryItem(name: "q", value: q),
+            ]
+            guard let url = comps.url else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 3.5)
             request.httpShouldHandleCookies = false
             request.setValue("Tune/1.0", forHTTPHeaderField: "User-Agent")
-            if let data = await fetch(request),
-               let isrc = bestDeezerMatch(data: data, title: title, artist: fullArtists, durationSec: durationSec) {
-                return isrc
+            let res = await fetch(request, using: deezerSession)
+            if res.status == 200 { got200 = true }
+            if let data = res.data {
+                let codes = rankedDeezerMatches(data: data, title: title, artist: fullArtists, durationSec: durationSec)
+                if !codes.isEmpty { return (codes, got200) }
             }
         }
-        return nil
+        return ([], got200)
     }
 
-    private static func queryMusicBrainz(title: String, fullArtists: String, queryArtist: String, durationSec: Int) async -> String? {
-        let lucene = #"recording:"\#(sanitizedQuote(title))" AND artist:"\#(sanitizedQuote(queryArtist))""#
-        guard let encoded = lucene.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://musicbrainz.org/ws/2/recording/?fmt=json&limit=5&inc=isrcs&query=\(encoded)") else { return nil }
+    private static func queryMusicBrainz(
+        title: String,
+        fullArtists: String,
+        queryArtist: String,
+        durationSec: Int
+    ) async -> (codes: [String], responded200: Bool) {
+        let lucene = #"recording:"\#(sanitizedQuote(title))" AND artist:"\#(sanitizedQuote(queryArtist))" AND isrc:*"#
+        guard var comps = URLComponents(string: "https://musicbrainz.org/ws/2/recording/") else { return ([], false) }
+        comps.queryItems = [
+            URLQueryItem(name: "fmt", value: "json"),
+            URLQueryItem(name: "limit", value: "8"),
+            URLQueryItem(name: "query", value: lucene),
+        ]
+        guard let url = comps.url else { return ([], false) }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1"
         var request = URLRequest(url: url, timeoutInterval: 5)
         request.httpShouldHandleCookies = false
-        request.setValue("Tune iOS/\(version) (https://github.com/tune-music/tune-ios)", forHTTPHeaderField: "User-Agent")
-        guard let data = await fetch(request) else { return nil }
-        return bestMusicBrainzMatch(data: data, title: title, artist: fullArtists, durationSec: durationSec)
+        request.setValue("TunePlayer/\(version) (https://github.com/tune-music/tune-ios)", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        for attempt in 0..<2 {
+            await waitMusicBrainzSlot()
+            let res = await fetch(request, using: mbSession)
+            if res.status == 200, let data = res.data {
+                return (rankedMusicBrainzMatches(data: data, title: title, artist: fullArtists, durationSec: durationSec), true)
+            }
+            if res.status == 503 && attempt == 0 {
+                continue
+            }
+            break
+        }
+        return ([], false)
     }
 
-    private static func fetch(_ request: URLRequest) async -> Data? {
+    private static func waitMusicBrainzSlot() async {
+        let step: UInt64 = 1_100_000_000
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let scheduled = max(now, nextMusicBrainzNs)
+        nextMusicBrainzNs = scheduled + step
+        lock.unlock()
+        if scheduled > now {
+            try? await Task.sleep(nanoseconds: scheduled - now)
+        }
+    }
+
+    private static func fetch(_ request: URLRequest, using urlSession: URLSession) async -> (data: Data?, status: Int) {
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  !data.isEmpty, data.count <= 512 * 1024 else { return nil }
-            return data
+            let (data, response) = try await urlSession.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(status), !data.isEmpty, data.count <= 512 * 1024 else {
+                return (nil, status)
+            }
+            return (data, status)
         } catch {
-            return nil
+            return (nil, 0)
         }
     }
 

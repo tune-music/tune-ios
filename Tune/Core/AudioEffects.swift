@@ -165,6 +165,8 @@ final class AudioEffects {
     private var profileNeedsCapture = false
     private let activeItemLock = NSLock()
     private var activeItemID: ObjectIdentifier?
+    private let systemHapticsLock = NSLock()
+    private var hapticsSuppressedBySystem = false
     private let haptics = MusicHaptics()
 
     func setCurrentTrack(_ id: String?, needsProfile: Bool) {
@@ -213,7 +215,17 @@ final class AudioEffects {
     }
 
     func setSuppressedBySystem(_ suppressed: Bool) {
+        systemHapticsLock.lock()
+        hapticsSuppressedBySystem = suppressed
+        systemHapticsLock.unlock()
         haptics.setSuppressedBySystem(suppressed)
+    }
+
+    fileprivate func isHapticsSuppressedBySystem() -> Bool {
+        guard systemHapticsLock.try() else { return false }
+        let suppressed = hapticsSuppressedBySystem
+        systemHapticsLock.unlock()
+        return suppressed
     }
 
     func flushHaptics() {
@@ -654,7 +666,7 @@ final class AudioEffects {
                 if eightD { applySpatial8D(buffers, frames: frames, clamping: !reverb) }
                 if reverb { mixHall(buffers, frames: frames, echo: effectiveEcho) }
             }
-            if current.hapticsEnabled, effects.isActiveItem(itemID), var analyzer = hapticAnalyzer, rate > 0 {
+            if current.hapticsEnabled, !effects.isHapticsSuppressedBySystem(), effects.isActiveItem(itemID), var analyzer = hapticAnalyzer, rate > 0 {
                 let startSec = (timeRange.start.isValid && timeRange.start.isNumeric) ? timeRange.start.seconds : fallbackStreamSec
                 analyzer.analyze(
                     list,
