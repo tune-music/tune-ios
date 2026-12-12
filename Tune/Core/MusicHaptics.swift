@@ -802,7 +802,7 @@ struct HapticBeatAnalyzer {
             switch mode {
             case .full:
                 let lvl = max(fullLevelSmooth, percTexLevel * 0.92)
-                onTexture(fftMediaUs, lvl, fullSharpSmooth)
+                onTexture(fftMediaSec, lvl, fullSharpSmooth)
             case .bass:
                 let sharp = min(0.22, max(0.08, 0.10 + bassLevel * 0.08))
                 onTexture(mediaSec, bassLevel, sharp)
