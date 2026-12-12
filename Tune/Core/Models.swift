@@ -461,19 +461,19 @@ enum Cover {
     /// Адрес обложки нужного размера. У Яндекса в адресе стоит %% вместо размера.
     static func url(_ uri: String?, side: Int) -> URL? {
         guard var text = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        if text.hasPrefix("http://") || text.hasPrefix("https://") {
-            if text.contains("%%") {
-                text = text.replacingOccurrences(of: "%%", with: "\(side)x\(side)")
-            }
-            return URL(string: text)
-        }
         text = text.replacingOccurrences(of: "%%", with: "\(side)x\(side)")
-        if text.hasPrefix("//") {
+        if text.lowercased().hasPrefix("http://") {
+            text = "https://" + text.dropFirst("http://".count)
+        } else if text.hasPrefix("//") {
             text = "https:" + text
-        } else {
+        } else if !text.lowercased().hasPrefix("https://") {
             text = "https://" + text
         }
-        return URL(string: text)
+        if let direct = URL(string: text) { return direct }
+        if let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            return URL(string: encoded)
+        }
+        return nil
     }
 }
 

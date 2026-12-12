@@ -10,8 +10,8 @@ enum ListKind: Hashable {
     case disliked
     case playlist(Playlist)
     case album(String)
-    case artist(String, String)
-    case artistFamiliar(String, String, Bool)
+    case artist(String, String, String? = nil)
+    case artistFamiliar(String, String, Bool, String? = nil)
 }
 
 /// Порядок треков на странице.
@@ -66,8 +66,9 @@ final class TrackListModel: ObservableObject {
         case .playlist(let playlist):
             title = playlist.title
             cover = playlist.cover
-        case .artist(_, let name), .artistFamiliar(_, let name, _):
+        case .artist(_, let name, let artistCover), .artistFamiliar(_, let name, _, let artistCover):
             title = name
+            cover = artistCover
         default:
             break
         }
@@ -126,8 +127,8 @@ final class TrackListModel: ObservableObject {
         switch kind {
         case .playlist(let playlist): key = "playlist:" + playlist.id
         case .album(let id): key = "album:" + id
-        case .artist(let id, _): key = "artist-tracks:" + id
-        case .artistFamiliar(let id, _, let wave): key = "artist-familiar:\(id):\(wave)"
+        case .artist(let id, _, _): key = "artist-tracks:" + id
+        case .artistFamiliar(let id, _, let wave, _): key = "artist-familiar:\(id):\(wave)"
         case .history: key = "history"
         default: return nil
         }
@@ -196,12 +197,16 @@ final class TrackListModel: ObservableObject {
                         self?.more = (info.albums + info.singles).filter { $0.id != id }
                     }
                 }
-            case .artist(let id, let name):
+            case .artist(let id, let name, let artistCover):
                 if title != name { title = name }
+                if cover == nil, let artistCover { cover = artistCover }
                 applyTracks(try await API.shared.artistTracks(id: id))
-            case .artistFamiliar(let id, let name, let wave):
+                if cover == nil { cover = tracks.first(where: { $0.cover != nil })?.cover }
+            case .artistFamiliar(let id, let name, let wave, let artistCover):
                 if title != name { title = name }
+                if cover == nil, let artistCover { cover = artistCover }
                 applyTracks(try await API.shared.familiarTracks(artist: id, wave: wave))
+                if cover == nil { cover = tracks.first(where: { $0.cover != nil })?.cover }
             }
             loaded = true
             loadFilters(for: kind)
@@ -328,8 +333,8 @@ final class TrackListModel: ObservableObject {
         case .album(let id):
             if albumKind == "podcast" || albumKind == "audiobook" { return nil }
             return "album:\(id)"
-        case .artist(let id, _): return "artist-tracks:\(id)"
-        case .artistFamiliar(let id, _, let wave): return "artist-familiar:\(id):\(wave)"
+        case .artist(let id, _, _): return "artist-tracks:\(id)"
+        case .artistFamiliar(let id, _, let wave, _): return "artist-familiar:\(id):\(wave)"
         case .disliked: return nil
         }
     }
@@ -575,8 +580,8 @@ struct TrackListScreen: View {
         case .disliked: return .various("Не нравится")
         case .playlist(let playlist): return PlayContext(kind: "playlist", item: playlist.id, name: title)
         case .album(let id): return PlayContext(kind: "album", item: id, name: model.title)
-        case .artist(let id, let name): return PlayContext(kind: "artist", item: id, name: name)
-        case .artistFamiliar(let id, let name, let wave):
+        case .artist(let id, let name, _): return PlayContext(kind: "artist", item: id, name: name)
+        case .artistFamiliar(let id, let name, let wave, _):
             return PlayContext(kind: "artist", item: "\(id):\(wave)", name: name)
         }
     }
@@ -588,8 +593,8 @@ struct TrackListScreen: View {
         case .history: return "История"
         case .disliked: return "Не нравится"
         case .playlist(let playlist): return model.title.isEmpty ? playlist.title : model.title
-        case .artist(_, let name): return name
-        case .artistFamiliar(_, _, let wave): return wave ? "Слушали в Волне" : "У вас в коллекции"
+        case .artist(_, let name, _): return name
+        case .artistFamiliar(_, _, let wave, _): return wave ? "Слушали в Волне" : "У вас в коллекции"
         case .album: return model.title
         }
     }
@@ -604,7 +609,7 @@ struct TrackListScreen: View {
             default: return "Альбом"
             }
         case .artist: return "Все треки"
-        case .artistFamiliar(_, let name, _): return name
+        case .artistFamiliar(_, let name, _, _): return name
         case .history: return "Вы слушали"
         case .downloads: return "На устройстве"
         case .disliked: return "Скрыто из рекомендаций"
@@ -649,7 +654,7 @@ struct TrackListScreen: View {
             .onReceive(Session.shared.$localLikedTracks.removeDuplicates()) {
                 if kind == .likes {
                     model.updateLocalLikes($0)
-                } else if case .artistFamiliar(_, _, false) = kind {
+                } else if case .artistFamiliar(_, _, false, _) = kind {
                     let updated = Set($0.map(\.id))
                     if let familiarLikes, familiarLikes != updated {
                         Task { await model.load(kind, force: true) }
@@ -746,7 +751,7 @@ struct TrackListScreen: View {
     }
 
     private var isArtistCollection: Bool {
-        if case .artistFamiliar(_, _, false) = kind { return true }
+        if case .artistFamiliar(_, _, false, _) = kind { return true }
         return false
     }
 
@@ -1506,6 +1511,8 @@ struct TrackListScreen: View {
             SymbolCover(symbol: "clock.arrow.circlepath", colors: SymbolCover.history, size: 82, corner: 18)
         case .disliked:
             SymbolCover(symbol: "hand.thumbsdown.fill", colors: SymbolCover.disliked, size: 82, corner: 18)
+        case .artist(_, _, let artistCover), .artistFamiliar(_, _, _, let artistCover):
+            CoverView(uri: cover, size: 168, corner: 18, round: artistCover != nil && cover == artistCover)
         default:
             CoverView(uri: cover, size: 168, corner: 18)
         }
@@ -1871,7 +1878,7 @@ struct ArtistScreen: View {
                     shelf("Последний релиз", [.album(release)])
                 }
                 if !page.popular.isEmpty {
-                    heading("Популярные треки", more: .artistTracks(id, page.name))
+                    heading("Популярные треки", more: .artistTracks(id, page.name, page.cover))
                     if !filters.isEmpty {
                         TrackFilterBar(filters: filters, selected: $selectedFilter)
                     }
@@ -1889,7 +1896,7 @@ struct ArtistScreen: View {
                     }
                 }
                 if let extraTracks = page.extraTracks, !extraTracks.isEmpty {
-                    heading("Добавленные треки", more: .artistTracks(id, page.name))
+                    heading("Добавленные треки", more: .artistTracks(id, page.name, page.cover))
                     let shown = Array(extraTracks.prefix(5))
                     ForEach(Array(shown.enumerated()), id: \.offset) { index, track in
                         TrackRow(track: track) {
@@ -1898,10 +1905,10 @@ struct ArtistScreen: View {
                     }
                 }
                 Section {
-                    Button { navigate(.artistFamiliar(id, page.name, false)) } label: {
+                    Button { navigate(.artistFamiliar(id, page.name, false, page.cover)) } label: {
                         Label("У вас в коллекции", systemImage: "heart")
                     }
-                    Button { navigate(.artistFamiliar(id, page.name, true)) } label: {
+                    Button { navigate(.artistFamiliar(id, page.name, true, page.cover)) } label: {
                         Label("Слушали в Волне", systemImage: "waveform")
                     }
                 }
