@@ -41,12 +41,22 @@ struct TrackISRCTests {
               "duration": 214,
               "isrc": "FR6V82120156",
               "artist": { "name": "Земфира" }
+            },
+            {
+              "id": 3,
+              "title": "Искала (Remastered)",
+              "duration": 215,
+              "isrc": "FR6V82120999",
+              "artist": { "name": "Земфира" }
             }
           ]
         }
         """.data(using: .utf8)!
         let studio = TrackISRC.bestDeezerMatch(data: json, title: "Искала", artist: "Земфира", durationSec: 214)
         assertCheck(studio == "FR6V82120156", "Should select studio ISRC matching 214s duration, got \(String(describing: studio))")
+
+        let ranked = TrackISRC.rankedDeezerMatches(data: json, title: "Искала", artist: "Земфира", durationSec: 214)
+        assertCheck(ranked == ["FR6V82120156", "FR6V82120999"], "Expected ranked studio/remaster ISRCs without distant live cut, got \(ranked)")
 
         let wrongArtist = TrackISRC.bestDeezerMatch(data: json, title: "Искала", artist: "Другой Артист", durationSec: 214)
         assertCheck(wrongArtist == nil, "Should reject non-matching artist, got \(String(describing: wrongArtist))")
@@ -66,6 +76,12 @@ struct TrackISRCTests {
               "artist-credit": [{ "name": "Nirvana" }]
             },
             {
+              "title": "Smells Like Teen Spirit",
+              "length": 301000,
+              "isrcs": [{"id": "USUM72303634"}, {"id": "USGF19942501"}],
+              "artist-credit": [{ "name": "Nirvana" }]
+            },
+            {
               "title": "Smells Like Teen Spirit (Acoustic Cover)",
               "length": 190000,
               "isrcs": ["XX0000000001"],
@@ -75,6 +91,14 @@ struct TrackISRCTests {
         }
         """.data(using: .utf8)!
         let found = TrackISRC.bestMusicBrainzMatch(data: json, title: "Smells Like Teen Spirit", artist: "Nirvana", durationSec: 301)
-        assertCheck(found == "USGF19942501", "Should pick matching MusicBrainz recording ISRC, got \(String(describing: found))")
+        assertCheck(found == "USUM72303634", "Exact title should rank first, got \(String(describing: found))")
+
+        let ranked = TrackISRC.rankedMusicBrainzMatches(data: json, title: "Smells Like Teen Spirit", artist: "Nirvana", durationSec: 301)
+        assertCheck(ranked == ["USUM72303634", "USGF19942501"], "Expected deduplicated MusicBrainz object + string ISRCs, got \(ranked)")
+
+        var comps = URLComponents(string: "https://musicbrainz.org/ws/2/recording/")!
+        comps.queryItems = [URLQueryItem(name: "query", value: #"recording:"Rock & Roll + More" AND artist:"AC+DC" AND isrc:*"#)]
+        let encodedQuery = comps.url?.query ?? ""
+        assertCheck(!encodedQuery.contains("+&") && encodedQuery.contains("%26"), "URLComponents should percent-encode & and + in query")
     }
 }

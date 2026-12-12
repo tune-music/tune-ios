@@ -173,6 +173,9 @@ struct HapticBeatAnalyzer {
     private var subPeak: Float = 0.12
     private var kickTexEnv: Float = 0
     private var snareTexEnv: Float = 0
+    private var shimmerTexEnv: Float = 0
+    private var recentDrumHops = 0
+    private var shimmerGrooveHops = 0
     private var texPeakRef: Float = 0.30
     private var texSharpSmooth: Float = 0.22
     private var textureEmitCounter = 0
@@ -182,6 +185,7 @@ struct HapticBeatAnalyzer {
     private let subPeakDecay: Float
     private let kickTexDecay: Float
     private let snareTexDecay: Float
+    private let shimmerDecay: Float
     private let texPeakDecay: Float
     private let texSharpAlpha: Float
     private let statsAlpha: Float
@@ -198,6 +202,7 @@ struct HapticBeatAnalyzer {
         subPeakDecay = expf(-1 / (Self.hopRateHz * 2.5))
         kickTexDecay = expf(-1 / (Self.hopRateHz * 0.080))
         snareTexDecay = expf(-1 / (Self.hopRateHz * 0.055))
+        shimmerDecay = expf(-1 / (Self.hopRateHz * 0.032))
         texPeakDecay = expf(-1 / (Self.hopRateHz * 2.4))
         texSharpAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.024))
         statsAlpha = 1 - expf(-1 / (Self.hopRateHz * 1.5))
@@ -288,6 +293,9 @@ struct HapticBeatAnalyzer {
         subPeak = 0.12
         kickTexEnv = 0
         snareTexEnv = 0
+        shimmerTexEnv = 0
+        recentDrumHops = 0
+        shimmerGrooveHops = 0
         texPeakRef = 0.30
         texSharpSmooth = 0.22
         textureEmitCounter = 0
@@ -405,8 +413,11 @@ struct HapticBeatAnalyzer {
 
         var kickNovelty: Float = 0
         var snareNovelty: Float = 0
+        var shimmerFlux: Float = 0
 
         if mode != .bass {
+            if recentDrumHops > 0 { recentDrumHops -= 1 }
+            if shimmerGrooveHops > 0 { shimmerGrooveHops -= 1 }
             computeFft()
 
             let magScale: Float = 2 / Float(Self.fftSize)
@@ -544,6 +555,7 @@ struct HapticBeatAnalyzer {
             } else {
                 snareNovelty = 0
             }
+            shimmerFlux = (bandFlux[21] + bandFlux[22]) * 0.5 + snareMeanFlux * 0.35
 
             let combinedOnset = kickNovelty + snareNovelty * 2.2
             onsetHistory[historyIndex] = combinedOnset
@@ -626,6 +638,8 @@ struct HapticBeatAnalyzer {
                     if pendingWaitHops <= 0 || currentNovelty < pendingScore * 0.5 {
                         let isKick = pendingKind == 1
                         onBeat(pendingMediaSec, pendingStrength, isKick ? 0.24 : 0.76, isKick)
+                        if recentDrumHops > 0 { shimmerGrooveHops = 140 }
+                        recentDrumHops = 120
                         let err = beatPhase < 0.5 ? beatPhase : beatPhase - 1
                         var p = beatPhase - err * 0.35
                         if p < 0 { p += 1 } else if p >= 1 { p -= 1 }
@@ -654,6 +668,9 @@ struct HapticBeatAnalyzer {
             pendingKind = 0
             kickTexEnv = 0
             snareTexEnv = 0
+            shimmerTexEnv = 0
+            recentDrumHops = 0
+            shimmerGrooveHops = 0
         }
 
         var percTexLevel: Float = 0
@@ -669,6 +686,10 @@ struct HapticBeatAnalyzer {
                 let targetSharp = min(0.88, max(0.10, (0.14 * kickTexEnv + 0.82 * snareTexEnv) / (kickTexEnv + snareTexEnv)))
                 texSharpSmooth += (targetSharp - texSharpSmooth) * texSharpAlpha
             }
+            let shimmerTarget: Float = shimmerGrooveHops > 0 && totalRms >= 0.025
+                ? min(0.24, shimmerFlux * 0.85)
+                : 0
+            shimmerTexEnv = max(shimmerTexEnv * shimmerDecay, shimmerTarget)
         }
 
         var bassLevel: Float = 0
@@ -689,16 +710,19 @@ struct HapticBeatAnalyzer {
                 let sharp = min(0.22, max(0.08, 0.10 + bassLevel * 0.08))
                 onTexture(mediaSec, bassLevel, sharp)
             case .beats:
-                onTexture(fftMediaSec, percTexLevel, texSharpSmooth)
+                let finalLevel = max(percTexLevel, shimmerTexEnv)
+                let finalSharp = percTexLevel >= shimmerTexEnv ? texSharpSmooth : max(texSharpSmooth, 0.86)
+                onTexture(fftMediaSec, finalLevel, finalSharp)
             case .combo:
-                let bassPart = bassLevel * 0.62
-                let percPart = percTexLevel * 0.95
+                let bassPart = bassLevel * 0.78
+                let percPart = max(percTexLevel * 0.95, shimmerTexEnv)
+                let percSharp: Float = (percTexLevel * 0.95) >= shimmerTexEnv ? texSharpSmooth : 0.86
                 let hi = max(bassPart, percPart)
                 let lo = min(bassPart, percPart)
                 let combinedLevel = min(1, max(0, hi + lo * 0.25))
                 let combinedSharp: Float
                 if bassPart + percPart > 0.005 {
-                    combinedSharp = min(0.88, max(0.08, (bassPart * 0.10 + percPart * texSharpSmooth) / (bassPart + percPart)))
+                    combinedSharp = min(0.88, max(0.08, (bassPart * 0.10 + percPart * percSharp) / (bassPart + percPart)))
                 } else {
                     combinedSharp = 0.12
                 }
@@ -784,6 +808,9 @@ final class MusicHaptics {
     private var activeTimebase: CMTimebase?
     private var currentTexLevel: Float = 0
     private var currentTexSharpness: Float = 0.20
+    private var displayedTexLevel: Float = 0
+    private var displayedTexSharpness: Float = 0.20
+    private var beatDuckUntil: TimeInterval = 0
 
     private var enabled = false
     private var mode: HapticMode = .combo
@@ -877,6 +904,9 @@ final class MusicHaptics {
         queue.async { [weak self] in
             self?.currentTexLevel = 0
             self?.currentTexSharpness = 0.20
+            self?.displayedTexLevel = 0
+            self?.displayedTexSharpness = 0.20
+            self?.beatDuckUntil = 0
             self?.silenceContinuous()
         }
     }
@@ -890,6 +920,9 @@ final class MusicHaptics {
             stopTimer()
             currentTexLevel = 0
             currentTexSharpness = 0.20
+            displayedTexLevel = 0
+            displayedTexSharpness = 0.20
+            beatDuckUntil = 0
             silenceContinuous()
             stopEngine()
             clearPendingState()
@@ -991,6 +1024,8 @@ final class MusicHaptics {
                 stateLock.unlock()
                 let leadDelta = delta - 0.008
                 let scheduleTime = leadDelta > 0.003 ? engineNow + leadDelta : CHHapticTimeImmediate
+                let effectiveTime = leadDelta > 0.003 ? engineNow + leadDelta : engineNow
+                beatDuckUntil = max(beatDuckUntil, effectiveTime + 0.038)
                 playBeat(engine: engine, strength: strength, sharpness: sharpness, isKick: isKick, atTime: scheduleTime)
                 stateLock.lock()
             }
@@ -1007,15 +1042,23 @@ final class MusicHaptics {
         stateLock.unlock()
 
         let minTexLevel: Float = mode == .bass ? 0.18 : 0.06
-        if currentTexLevel > minTexLevel {
-            updateContinuous(engine: engine, level: currentTexLevel, sharpness: currentTexSharpness)
+        let targetLevel = currentTexLevel > minTexLevel ? currentTexLevel : 0
+        let levelAlpha: Float = targetLevel > displayedTexLevel ? 0.55 : 0.32
+        displayedTexLevel += (targetLevel - displayedTexLevel) * levelAlpha
+        if targetLevel > 0.02 {
+            displayedTexSharpness += (currentTexSharpness - displayedTexSharpness) * 0.45
+        }
+        if displayedTexLevel > 0.03 {
+            let duckGain: Float = engineNow < beatDuckUntil ? 0.32 : 1.0
+            updateContinuous(engine: engine, level: displayedTexLevel * duckGain, sharpness: displayedTexSharpness)
         } else {
+            displayedTexLevel = 0
             silenceContinuous()
         }
     }
 
     private func playBeat(engine: CHHapticEngine, strength: Float, sharpness: Float, isKick: Bool, atTime: TimeInterval) {
-        let baseScale = isKick ? strength * 0.88 : strength * 0.78
+        let baseScale = isKick ? strength : strength * 0.88
         let scaled = min(1, max(0.1, baseScale * intensity))
         let event = CHHapticEvent(
             eventType: .hapticTransient,
@@ -1064,8 +1107,8 @@ final class MusicHaptics {
             let scale: Float
             switch mode {
             case .bass: scale = 0.85
-            case .beats: scale = 0.78
-            case .combo: scale = 0.72
+            case .beats: scale = 0.82
+            case .combo: scale = 0.84
             }
             let controlIntensity = min(1, max(0, level * intensity * scale))
             let controlSharpness = min(1, max(0, sharpness))
