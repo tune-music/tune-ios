@@ -907,7 +907,7 @@ final class Player: NSObject, ObservableObject {
                let plan = self.fadeWindow(from: cur, currentDuration: self.progress.duration, to: track, nextDuration: track.duration),
                plan.inStart >= 0.08 {
                 seekTarget = plan.inStart
-                self.spare.seek(to: CMTime(seconds: seekTarget, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                self.spare.seek(to: CMTime(seconds: seekTarget, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
             }
             self.preloaded = (track.id, item, version, seekTarget)
         }
