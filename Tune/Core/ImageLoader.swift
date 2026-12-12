@@ -221,8 +221,8 @@ struct CoverView: View {
                 loaded = (uri, image)
             }
         }
-        .onReceive(Connectivity.shared.$online.removeDuplicates()) { online in
-            if online, shown == nil, let uri, !uri.isEmpty {
+        .onReceive(Connectivity.shared.onlineRestored) {
+            if shown == nil, let uri, !uri.isEmpty {
                 retry += 1
             }
         }
