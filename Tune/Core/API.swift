@@ -182,7 +182,8 @@ final class API {
             genres: genres.isEmpty ? nil : genres,
             year: year,
             language: language,
-            similarArtists: similarArtists.isEmpty ? nil : similarArtists)
+            similarArtists: similarArtists.isEmpty ? nil : similarArtists,
+            mediaType: value["type"].string)
     }
 
     private static func parsePlaylist(_ value: JSON, owner: String) -> Playlist? {

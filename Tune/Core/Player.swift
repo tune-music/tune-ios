@@ -173,7 +173,7 @@ final class Player: NSObject, ObservableObject {
     private var generation = 0
     private static let tickInterval: Double = 0.15
     private var loadTask: Task<Void, Never>?
-    private var preloaded: (id: String, item: AVPlayerItem, version: TrackFiles.Version?)?
+    private var preloaded: (id: String, item: AVPlayerItem, version: TrackFiles.Version?, seekedTo: Double)?
     private var preloadTask: Task<Void, Never>?
     private struct NextTrack {
         let track: Track
@@ -483,8 +483,8 @@ final class Player: NSObject, ObservableObject {
         progress.duration = track.duration
         itemObservation = nil
         itemLoadedAt = nil
-        let out = crossOut
-        crossOut = nil
+        let plan = pendingFade
+        pendingFade = nil
         // Трек мог уже уходить переходом раньше (вернулись к нему кнопкой «назад»): в этот раз
         // он снова перетекает в следующий.
         fadedFor = nil
@@ -504,16 +504,22 @@ final class Player: NSObject, ObservableObject {
             spare = old
             watch()
             let level = Self.level(for: track)
-            if autoplay, let out, old.rate > 0, let fade = points(track, duration: ready.item.duration.seconds) {
-                // Новый трек нарастает ровно столько, сколько затихает прежний; в волне-сете — по
-                // своим точкам и с начала сведения.
-                let rise = mixWave ? (fade.inStart, fade.inStop) : (fade.inStart, fade.inStart + (out.1 - out.0))
-                if mixWave, fade.inStart > 0 {
-                    av.seek(to: CMTime(seconds: fade.inStart, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            if autoplay, let plan, old.rate > 0 {
+                if plan.inStart >= 0.08 {
+                    let currentAt = av.currentTime().seconds
+                    if !currentAt.isFinite || abs(currentAt - plan.inStart) > 0.15 {
+                        av.seek(to: CMTime(seconds: plan.inStart, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                } else if ready.seekedTo > 0 {
+                    av.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                 }
+                progress.position = plan.inStart
                 av.volume = 0
-                crossfade(from: old, out: out, rise: rise, level: level)
+                crossfade(from: old, plan: plan, level: level)
             } else {
+                if ready.seekedTo > 0 && !mixWave {
+                    av.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
                 old.pause()
                 old.replaceCurrentItem(with: nil)
                 av.volume = level
@@ -896,7 +902,14 @@ final class Player: NSObject, ObservableObject {
             self.spare.pause()
             self.spare.volume = 0
             self.spare.replaceCurrentItem(with: item)
-            self.preloaded = (track.id, item, version)
+            var seekTarget: Double = 0
+            if Settings.crossfade != 0, let cur = self.current,
+               let plan = self.fadeWindow(from: cur, currentDuration: self.progress.duration, to: track, nextDuration: track.duration),
+               plan.inStart >= 0.08 {
+                seekTarget = plan.inStart
+                self.spare.seek(to: CMTime(seconds: seekTarget, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            self.preloaded = (track.id, item, version, seekTarget)
         }
     }
 
@@ -947,8 +960,8 @@ final class Player: NSObject, ObservableObject {
 
     // MARK: - Громкость и плавный переход
 
-    /// Окно затухания играющего трека: задаётся, когда пора переходить к следующему.
-    private var crossOut: (Double, Double)?
+    /// Окно перехода к следующему треку: задаётся, когда пора начинать сведение.
+    private var pendingFade: FadeWindow?
 
     private var mixWave: Bool {
         wave != nil && waveSeeds.contains { $0.hasPrefix("mix-") }
@@ -972,28 +985,16 @@ final class Player: NSObject, ObservableObject {
         learnLoudness(track)
     }
 
-    /// Точки перехода трека. «Авто»: разметка Яндекса, в волне-сете своя, плотнее обычной;
-    /// без разметки — ровный переход на 6 секунд, чтобы перетекали любые треки. С заданной
-    /// длиной — ровный переход на неё. Короткие треки, подкасты и книги без перехода.
-    private func points(_ track: Track, duration: Double) -> FadePoints? {
-        let length = duration.isFinite && duration > 0 ? duration : track.duration
-        let setting = Settings.crossfade
-        if setting > 0 {
-            let span = Double(setting)
-            guard length >= 30 else { return nil }
-            return FadePoints(inStart: 0, inStop: span, outStart: length - span, outStop: length)
-        }
-        if let marked = mixWave ? (track.mixFade ?? track.fade) : track.fade { return marked }
-        guard length >= 30 else { return nil }
-        return FadePoints(inStart: 0, inStop: 6, outStart: length - 6, outStop: length)
-    }
-
-    /// Когда затухает играющий трек: в конце его окна и не дольше 6 секунд — точки Яндекса
-    /// бывают и на 10–15 секунд, трек тогда уходил задолго до конца. В волне-сете переход —
-    /// часть сведения, его длина не режется.
-    private func window(_ fade: FadePoints) -> (Double, Double) {
-        if mixWave || Settings.crossfade > 0 { return (fade.outStart, fade.outStop) }
-        return (max(fade.outStart, fade.outStop - 6), fade.outStop)
+    /// Точки перехода пары треков с учётом режима («Авто», ручная длина или волна-сет).
+    private func fadeWindow(from track: Track, currentDuration: Double, to next: Track, nextDuration: Double) -> FadeWindow? {
+        CrossfadePlanner.window(
+            current: track,
+            next: next,
+            currentDuration: currentDuration,
+            nextDuration: nextDuration,
+            setting: Settings.crossfade,
+            mix: mixWave
+        )
     }
 
     /// Доля пути от начала окна до конца, от 0 до 1.
@@ -1023,10 +1024,16 @@ final class Player: NSObject, ObservableObject {
     /// Переход по месту в каждом треке, а не по таймеру: прежний затихает в своём окне и там
     /// кончается, новый нарастает в своём. Громкость идёт по S-кривой — в начале и в конце
     /// окна меняется медленно, без рывка, а громкости двух треков в сумме дают единицу.
-    private func crossfade(from old: AVPlayer, out: (Double, Double), rise: (Double, Double), level: Float) {
+    private func crossfade(from old: AVPlayer, plan: FadeWindow, level: Float) {
         fading = old
         let start = old.volume
         let player = av
+        let oldNow = old.currentTime().seconds
+        let outStart = oldNow.isFinite ? max(plan.outStart, min(oldNow, plan.outEnd - 0.25)) : plan.outStart
+        let out = (outStart, plan.outEnd)
+        let rise = (plan.inStart, plan.inEnd)
+        let startedAt = Date()
+        let maxSpan = max(out.1 - out.0, rise.1 - rise.0)
         fadeTask = Task { [weak self] in
             var gone = false
             while !Task.isCancelled {
@@ -1046,7 +1053,8 @@ final class Player: NSObject, ObservableObject {
                     player.volume = level * pow(sin(Self.part(now, rise) * .pi / 2), 2)
                 }
                 if gone, !now.isFinite || now >= rise.1 { break }
-                try? await Task.sleep(nanoseconds: 40_000_000)
+                if Date().timeIntervalSince(startedAt) > maxSpan + 3.0 { break }
+                try? await Task.sleep(nanoseconds: 25_000_000)
             }
             guard !Task.isCancelled else { return }
             self?.endFade()
@@ -1077,6 +1085,7 @@ final class Player: NSObject, ObservableObject {
         fadeTask?.cancel()
         fadeTask = nil
         fading = nil
+        pendingFade = nil
         watchdogTask?.cancel()
         watchdogTask = nil
         preloadTask?.cancel()
@@ -1435,7 +1444,7 @@ final class Player: NSObject, ObservableObject {
             return
         }
         if repeatMode == .one, let track = current {
-            crossOut = nil
+            pendingFade = nil
             av.seek(to: .zero)
             av.play()
             listen = Listen(track: track, context: context, session: wave)
@@ -1514,7 +1523,7 @@ final class Player: NSObject, ObservableObject {
     private func finishQueue() {
         loadTask?.cancel()
         loadTask = nil
-        crossOut = nil
+        pendingFade = nil
         isPlaying = false
         isBuffering = false
         audioEffects.setPlaybackActive(false)
@@ -1654,16 +1663,15 @@ final class Player: NSObject, ObservableObject {
         if av.rate > 0 {
             listen?.played += Self.tickInterval
         }
-        // Плавный переход: трек дошёл до начала своего окна затухания, и у следующего
-        // тоже есть точки перехода. Повтор одного трека переходом не идёт.
+        // Плавный переход: трек дошёл до начала своего окна затухания, и следующий
+        // тоже допускает сведение. Повтор одного трека переходом не идёт.
         if Settings.crossfade != 0, av.rate > 0, repeatMode != .one, !sleepAfterTrack, let track = current, fadedFor != track.id,
            let ready = preloaded, let next = nextTrack(), next.track.id == ready.id,
-           ready.item.status == .readyToPlay, let fade = points(track, duration: progress.duration),
-           points(next.track, duration: ready.item.duration.seconds) != nil {
-            let out = window(fade)
-            if seconds >= out.0, seconds < out.1 {
+           ready.item.status == .readyToPlay,
+           let plan = fadeWindow(from: track, currentDuration: progress.duration, to: next.track, nextDuration: ready.item.duration.seconds) {
+            if seconds >= plan.outStart, seconds < plan.outEnd - 0.05 {
                 fadedFor = track.id
-                crossOut = out
+                pendingFade = plan
                 trackEnded()
             }
         }

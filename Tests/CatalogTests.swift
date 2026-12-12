@@ -29,6 +29,7 @@ struct CatalogTests {
         testChronologicalHistoryMerge()
         testAudioRevAndCacheTagDetection()
         testCatalogLifecycleRedirectsAndPruning()
+        testCrossfadePlanner()
         print("Catalog unit checks passed")
     }
 
@@ -1044,5 +1045,82 @@ struct CatalogTests {
         assertCheck(lib.likedTracksMeta["9000000099"]?.active == false, "Tombstone required for deleted track")
         assertCheck(lib.likedAlbums.isEmpty && lib.likedArtists.isEmpty && lib.likedPlaylists.isEmpty && lib.pins.isEmpty && lib.history.isEmpty, "Dead synthetic items must be pruned")
         assertCheck(lib.playlistTracks["u:3"] == ["9000000050"], "Playlist should only keep active track")
+    }
+
+    private static func testCrossfadePlanner() {
+        func makeFadeTrack(
+            id: String,
+            durationMs: Int = 180_000,
+            fade: FadePoints? = nil,
+            mixFade: FadePoints? = nil,
+            mediaType: String? = "music"
+        ) -> Track {
+            Track(
+                id: id,
+                title: "Track \(id)",
+                version: nil,
+                artists: "Artist",
+                artistList: [],
+                durationMs: durationMs,
+                cover: nil,
+                albumId: nil,
+                albumTitle: "",
+                explicit: false,
+                hasLyrics: false,
+                unavailable: false,
+                uncensored: false,
+                batch: nil,
+                loudness: nil,
+                peak: nil,
+                fade: fade,
+                mixFade: mixFade,
+                ugc: false,
+                mediaType: mediaType
+            )
+        }
+        func close(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-6 }
+        func checkWindow(_ w: FadeWindow?, _ outStart: Double, _ outEnd: Double, _ inStart: Double, _ inEnd: Double, _ label: String) {
+            guard let w else {
+                assertCheck(false, "\(label): expected FadeWindow, got nil")
+                return
+            }
+            assertCheck(
+                close(w.outStart, outStart) && close(w.outEnd, outEnd) && close(w.inStart, inStart) && close(w.inEnd, inEnd),
+                "\(label): got \(w), expected (\(outStart), \(outEnd), \(inStart), \(inEnd))"
+            )
+        }
+
+        let a = makeFadeTrack(id: "1", durationMs: 180_000)
+        let b = makeFadeTrack(id: "2", durationMs: 200_000)
+        assertCheck(CrossfadePlanner.window(current: a, next: b, currentDuration: 180, nextDuration: 200, setting: 0, mix: false) == nil, "Off setting must return nil")
+        assertCheck(CrossfadePlanner.window(current: makeFadeTrack(id: "s", durationMs: 25_000), next: b, currentDuration: 25, nextDuration: 200, setting: 5, mix: false) == nil, "Short current must return nil")
+        assertCheck(CrossfadePlanner.window(current: a, next: makeFadeTrack(id: "s2", durationMs: 25_000), currentDuration: 180, nextDuration: 25, setting: -1, mix: false) == nil, "Short next must return nil")
+        assertCheck(CrossfadePlanner.window(current: makeFadeTrack(id: "p", mediaType: "podcast_episode"), next: b, currentDuration: 180, nextDuration: 200, setting: -1, mix: false) == nil, "Podcast must return nil")
+
+        let aTrail = makeFadeTrack(id: "3", durationMs: 180_000, fade: FadePoints(inStart: 0, inStop: 1.0, outStart: 173.0, outStop: 177.0))
+        let bLead = makeFadeTrack(id: "4", durationMs: 200_000, fade: FadePoints(inStart: 1.2, inStop: 3.0, outStart: 195.0, outStop: 200.0))
+        checkWindow(CrossfadePlanner.window(current: aTrail, next: bLead, currentDuration: 180, nextDuration: 200, setting: 5, mix: false), 172.0, 177.0, 1.2, 6.2, "Manual silence trim")
+
+        checkWindow(CrossfadePlanner.window(current: a, next: b, currentDuration: 180, nextDuration: 200, setting: -1, mix: false), 176.0, 180.0, 0.0, 4.0, "Auto unmarked 4s")
+
+        let coldOut = makeFadeTrack(id: "5", durationMs: 180_000, fade: FadePoints(inStart: 0, inStop: 0.2, outStart: 178.6, outStop: 179.0))
+        let coldIn = makeFadeTrack(id: "6", durationMs: 200_000, fade: FadePoints(inStart: 0.5, inStop: 0.7, outStart: 196.0, outStop: 200.0))
+        checkWindow(CrossfadePlanner.window(current: coldOut, next: coldIn, currentDuration: 180, nextDuration: 200, setting: -1, mix: false), 178.6, 179.0, 0.5, 0.9, "Cold out + cold in")
+
+        let longOut = makeFadeTrack(id: "7", durationMs: 180_000, fade: FadePoints(inStart: 0, inStop: 0.5, outStart: 160.0, outStop: 174.0))
+        checkWindow(CrossfadePlanner.window(current: longOut, next: coldIn, currentDuration: 180, nextDuration: 200, setting: -1, mix: false), 172.5, 174.0, 0.5, 1.0, "Long out + punchy in")
+
+        let slowIn = makeFadeTrack(id: "8", durationMs: 200_000, fade: FadePoints(inStart: 0.3, inStop: 4.3, outStart: 196.0, outStop: 200.0))
+        checkWindow(CrossfadePlanner.window(current: coldOut, next: slowIn, currentDuration: 180, nextDuration: 200, setting: -1, mix: false), 178.6, 179.0, 0.3, 1.7, "Cold out + slow in")
+
+        let longIn = makeFadeTrack(id: "9", durationMs: 200_000, fade: FadePoints(inStart: 0.2, inStop: 8.2, outStart: 196.0, outStop: 200.0))
+        checkWindow(CrossfadePlanner.window(current: longOut, next: longIn, currentDuration: 180, nextDuration: 200, setting: -1, mix: false), 168.0, 174.0, 0.2, 6.2, "Long out + long in")
+
+        let mixA = makeFadeTrack(id: "10", durationMs: 200_000, mixFade: FadePoints(inStart: 0, inStop: 5.0, outStart: 185.0, outStop: 195.0))
+        let mixB = makeFadeTrack(id: "11", durationMs: 210_000, mixFade: FadePoints(inStart: 3.0, inStop: 11.0, outStart: 195.0, outStop: 205.0))
+        checkWindow(CrossfadePlanner.window(current: mixA, next: mixB, currentDuration: 200, nextDuration: 210, setting: -1, mix: true), 185.0, 195.0, 3.0, 11.0, "Mix wave")
+
+        let mixBShort = makeFadeTrack(id: "12", durationMs: 210_000, mixFade: FadePoints(inStart: 2.0, inStop: 2.3, outStart: 195.0, outStop: 205.0))
+        checkWindow(CrossfadePlanner.window(current: mixA, next: mixBShort, currentDuration: 200, nextDuration: 210, setting: -1, mix: true), 185.0, 195.0, 2.0, 12.0, "Mix wave short in fallback")
     }
 }
