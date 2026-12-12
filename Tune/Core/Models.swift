@@ -462,11 +462,11 @@ enum Cover {
     static func url(_ uri: String?, side: Int) -> URL? {
         guard var text = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         text = text.replacingOccurrences(of: "%%", with: "\(side)x\(side)")
-        if text.lowercased().hasPrefix("http://") {
-            text = "https://" + text.dropFirst("http://".count)
+        if text.hasPrefix("http://") || text.hasPrefix("https://") {
+            // keep scheme intact
         } else if text.hasPrefix("//") {
             text = "https:" + text
-        } else if !text.lowercased().hasPrefix("https://") {
+        } else {
             text = "https://" + text
         }
         if let direct = URL(string: text) { return direct }
