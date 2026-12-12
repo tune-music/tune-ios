@@ -1039,11 +1039,12 @@ private struct LyricsPane: View {
     private func text(_ lines: [LyricLine]) -> some View {
         let hasTimed = lines.contains { $0.time != nil }
         return GeometryReader { viewport in
-            scrollText(lines, verticalPadding: hasTimed ? max(0, viewport.size.height / 2 - 16) : 16)
+            let padding = hasTimed ? max(0, viewport.size.height / 2 - 16) : max(24, viewport.size.height * 0.16)
+            scrollText(lines, verticalPadding: padding, viewportSize: viewport.size)
         }
     }
 
-    private func scrollText(_ lines: [LyricLine], verticalPadding: CGFloat) -> some View {
+    private func scrollText(_ lines: [LyricLine], verticalPadding: CGFloat, viewportSize: CGSize) -> some View {
         let first = lines.first?.id
         let timed = lines.filter { $0.time != nil }
         let anchor = active ?? first
@@ -1080,6 +1081,8 @@ private struct LyricsPane: View {
                 // Запас сверху и снизу: первая и последняя строки тоже встают по центру.
                 .padding(.vertical, verticalPadding)
             }
+            .frame(width: viewportSize.width, height: viewportSize.height)
+            .clipped()
             // Строки растворяются у верхнего и нижнего края.
             .mask {
                 LinearGradient(
@@ -1101,6 +1104,7 @@ private struct LyricsPane: View {
                         }
                     }
                     .onEnded { _ in
+                        guard !timed.isEmpty else { return }
                         touched = Date()
                         recenterTask?.cancel()
                         recenterTask = Task {
@@ -1122,7 +1126,7 @@ private struct LyricsPane: View {
             }
             .onChange(of: anchor) { line in
                 // Пока текст листают и ещё три секунды после, он не убегает к звучащей строке.
-                guard let line, !touching, Date().timeIntervalSince(touched) > 3 else { return }
+                guard !timed.isEmpty, let line, !touching, Date().timeIntervalSince(touched) > 3 else { return }
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) {
                     proxy.scrollTo(line, anchor: .center)
                 }

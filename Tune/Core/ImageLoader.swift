@@ -89,6 +89,30 @@ final class ImageLoader {
         Storage.covers.appendingPathComponent(Storage.hash(uri))
     }
 
+    private func downloadData(from url: URL) async -> (Data?, Int?) {
+        for attempt in 0..<2 {
+            do {
+                let (data, response) = try await http.data(from: url)
+                let status = (response as? HTTPURLResponse)?.statusCode
+                if let status, (200..<300).contains(status) {
+                    return (data, status)
+                }
+                if attempt == 0, let status, status == 429 || status >= 500 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    continue
+                }
+                return (nil, status)
+            } catch {
+                if attempt == 0, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    continue
+                }
+                return (nil, nil)
+            }
+        }
+        return (nil, nil)
+    }
+
     private func fetch(_ uri: String, _ side: Int) async -> UIImage? {
         if uri.hasPrefix("tune-override:") {
             let name = String(uri.dropFirst("tune-override:".count))
@@ -99,13 +123,21 @@ final class ImageLoader {
         if let data = try? Data(contentsOf: pinned(uri)), let image = Self.decode(data, side: side) { return image }
         let file = Storage.images.appendingPathComponent("\(Storage.hash(uri))-\(side)")
         if let data = try? Data(contentsOf: file), let image = Self.decode(data, side: side) { return image }
-        guard let url = Cover.url(uri, side: side),
-              let (data, response) = try? await http.data(from: url),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let image = Self.decode(data, side: side)
-        else { return nil }
-        try? data.write(to: file, options: .atomic)
-        return image
+        guard let url = Cover.url(uri, side: side) else { return nil }
+        let (primaryData, status) = await downloadData(from: url)
+        if let data = primaryData, let image = Self.decode(data, side: side) {
+            try? data.write(to: file, options: .atomic)
+            return image
+        }
+        if let status, (status == 400 || status == 404), side > 200, uri.contains("%%"),
+           let fallbackURL = Cover.url(uri, side: 200) {
+            let (fallbackData, _) = await downloadData(from: fallbackURL)
+            if let data = fallbackData, let image = Self.decode(data, side: side) {
+                try? data.write(to: file, options: .atomic)
+                return image
+            }
+        }
+        return nil
     }
 
     /// Сохраняет обложку насовсем: для скачанных треков.
@@ -163,6 +195,7 @@ struct CoverView: View {
     var backdrop: Color? = Theme.raised
 
     @State private var loaded: (uri: String, image: UIImage)?
+    @State private var retry = 0
 
     var body: some View {
         let side = ImageLoader.side(for: size)
@@ -182,10 +215,15 @@ struct CoverView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: round ? size / 2 : corner, style: .continuous))
-        .task(id: uri) {
+        .task(id: "\(uri ?? "")|\(side)|\(retry)") {
             guard let uri, !uri.isEmpty, ImageLoader.shared.cached(uri, side: side) == nil else { return }
             if let image = await ImageLoader.shared.load(uri, side: side), !Task.isCancelled {
                 loaded = (uri, image)
+            }
+        }
+        .onReceive(Connectivity.shared.$online.removeDuplicates()) { online in
+            if online, shown == nil, let uri, !uri.isEmpty {
+                retry += 1
             }
         }
     }

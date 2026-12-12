@@ -140,7 +140,7 @@ final class API {
            let patch = Uncensor.shared.patch(album: fields, id: albumID) {
             album = JSON(patch)
         }
-        let cover = value["coverUri"].string ?? album["coverUri"].string ?? album["cover"]["uri"].string
+        let cover = value["coverUri"].string ?? album["coverUri"].string ?? album["cover"]["uri"].string ?? value["ogImage"].string ?? album["ogImage"].string
         let lyrics = value["lyricsInfo"]
         var genres: [String] = []
         for raw in value["genres"].array.compactMap(\.string) {
