@@ -3,6 +3,7 @@ import CoreHaptics
 import CoreMedia
 
 enum HapticMode: Int, CaseIterable, Identifiable {
+    case full = 3
     case combo = 0
     case beats = 1
     case bass = 2
@@ -11,6 +12,7 @@ enum HapticMode: Int, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .full: return "Весь трек"
         case .combo: return "Ритм и бас"
         case .beats: return "Только ритм"
         case .bass: return "Глубокий бас"
@@ -19,6 +21,7 @@ enum HapticMode: Int, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
+        case .full: return "Полная динамика трека: вокал, инструменты, бас и ударные с передачей тембра и акцентов."
         case .combo: return "Живая тактильная текстура ударных с акцентами и плавная волна глубокого баса."
         case .beats: return "Плавная тактильная текстура барабанов с чёткими акцентами без реакции на вокал и гитары."
         case .bass: return "Плавная тактильная волна только на низких частотах без реакции на вокал."
@@ -129,8 +132,10 @@ struct HapticBeatAnalyzer {
 
     private let bandLo: [Int]
     private let bandHi: [Int]
+    private let bandSharpTable: [Float]
     private var bandRms = [Float](repeating: 0, count: numBands)
     private var bandLog = [Float](repeating: 0, count: numBands)
+    private var fullPrevLog = [Float](repeating: 0, count: numBands)
     private var prevBandLog1 = [Float](repeating: 0, count: numBands)
     private var prevBandLog2 = [Float](repeating: 0, count: numBands)
     private var bandHist = [Float](repeating: 0, count: numBands * hWin)
@@ -178,6 +183,12 @@ struct HapticBeatAnalyzer {
     private var shimmerGrooveHops = 0
     private var texPeakRef: Float = 0.30
     private var texSharpSmooth: Float = 0.22
+    private var fullFastEnv: Float = 0
+    private var fullMedEnv: Float = 0
+    private var fullLongRms: Float = 0.12
+    private var fullPeakRms: Float = 0.18
+    private var fullLevelSmooth: Float = 0
+    private var fullSharpSmooth: Float = 0.30
     private var textureEmitCounter = 0
 
     private let subAttackAlpha: Float
@@ -188,6 +199,14 @@ struct HapticBeatAnalyzer {
     private let shimmerDecay: Float
     private let texPeakDecay: Float
     private let texSharpAlpha: Float
+    private let fullFastAttack: Float
+    private let fullFastRelease: Float
+    private let fullMedAlpha: Float
+    private let fullLongAlpha: Float
+    private let fullPeakDecay: Float
+    private let fullOutAttack: Float
+    private let fullOutRelease: Float
+    private let fullSharpAlpha: Float
     private let statsAlpha: Float
     private let peakRefDecay: Float
 
@@ -205,6 +224,14 @@ struct HapticBeatAnalyzer {
         shimmerDecay = expf(-1 / (Self.hopRateHz * 0.032))
         texPeakDecay = expf(-1 / (Self.hopRateHz * 2.4))
         texSharpAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.024))
+        fullFastAttack = 1 - expf(-1 / (Self.hopRateHz * 0.015))
+        fullFastRelease = 1 - expf(-1 / (Self.hopRateHz * 0.065))
+        fullMedAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.35))
+        fullLongAlpha = 1 - expf(-1 / (Self.hopRateHz * 3.5))
+        fullPeakDecay = expf(-1 / (Self.hopRateHz * 4.0))
+        fullOutAttack = 1 - expf(-1 / (Self.hopRateHz * 0.016))
+        fullOutRelease = 1 - expf(-1 / (Self.hopRateHz * 0.065))
+        fullSharpAlpha = 1 - expf(-1 / (Self.hopRateHz * 0.025))
         statsAlpha = 1 - expf(-1 / (Self.hopRateHz * 1.5))
         peakRefDecay = expf(-1 / (Self.hopRateHz * 2.6))
 
@@ -236,14 +263,17 @@ struct HapticBeatAnalyzer {
         let binHz = clamped / Float(Self.fftSize)
         var loArr = [Int](repeating: 1, count: Self.numBands)
         var hiArr = [Int](repeating: 1, count: Self.numBands)
+        var sharpArr = [Float](repeating: 0.3, count: Self.numBands)
         for b in 0..<Self.numBands {
-            let lo = min(Self.fftHalf - 1, max(1, Int((Self.bandEdges[b] / binHz).rounded())))
+            let lo = (Self.fftHalf - 1) > 1 ? min(Self.fftHalf - 1, max(1, Int((Self.bandEdges[b] / binHz).rounded()))) : 1
             let hi = max(lo, min(Self.fftHalf - 1, max(1, Int((Self.bandEdges[b + 1] / binHz).rounded()) - 1)))
             loArr[b] = lo
             hiArr[b] = hi
+            sharpArr[b] = 0.08 + 0.84 * powf(Float(b) / Float(Self.numBands - 1), 0.75)
         }
         self.bandLo = loArr
         self.bandHi = hiArr
+        self.bandSharpTable = sharpArr
 
         subLp1.configureLowPass(sampleRate: clamped, freqHz: 85, q: 0.7071)
         subLp2.configureLowPass(sampleRate: clamped, freqHz: 85, q: 0.7071)
@@ -260,6 +290,7 @@ struct HapticBeatAnalyzer {
             prevBandLog1[i] = 0
             prevBandLog2[i] = 0
             bandMed[i] = 0
+            fullPrevLog[i] = 0
         }
         for i in bandHist.indices { bandHist[i] = 0 }
         for i in medianScratch.indices { medianScratch[i] = 0 }
@@ -298,6 +329,12 @@ struct HapticBeatAnalyzer {
         shimmerGrooveHops = 0
         texPeakRef = 0.30
         texSharpSmooth = 0.22
+        fullFastEnv = 0
+        fullMedEnv = 0
+        fullLongRms = 0.12
+        fullPeakRms = 0.18
+        fullLevelSmooth = 0
+        fullSharpSmooth = 0.30
         textureEmitCounter = 0
     }
 
@@ -690,6 +727,63 @@ struct HapticBeatAnalyzer {
                 ? min(0.24, shimmerFlux * 0.85)
                 : 0
             shimmerTexEnv = max(shimmerTexEnv * shimmerDecay, shimmerTarget)
+
+            if mode == .full {
+                var wSumSq: Float = 0
+                var wLin: Float = 0
+                var sharpNum: Float = 0
+                var fluxSum: Float = 0
+                var fluxSharpNum: Float = 0
+                for b in 0..<Self.numBands {
+                    let bw: Float
+                    if b <= 2 { bw = 1.35 }
+                    else if b <= 4 { bw = 1.05 }
+                    else if b <= 11 { bw = 0.95 }
+                    else if b <= 20 { bw = 0.78 }
+                    else { bw = 0.45 }
+                    let wr = bandRms[b] * bw
+                    wSumSq += wr * wr
+                    wLin += wr
+                    sharpNum += wr * bandSharpTable[b]
+                    let curLog = bandLog[b]
+                    let d = max(0, curLog - fullPrevLog[b])
+                    fullPrevLog[b] = curLog
+                    fluxSum += d * bw
+                    fluxSharpNum += d * bw * bandSharpTable[b]
+                }
+                let bandEnergy = sqrtf(wSumSq)
+                let fastAlpha = bandEnergy > fullFastEnv ? fullFastAttack : fullFastRelease
+                fullFastEnv += (bandEnergy - fullFastEnv) * fastAlpha
+                fullMedEnv += (bandEnergy - fullMedEnv) * fullMedAlpha
+                if bandEnergy > 0.015 {
+                    fullLongRms += (bandEnergy - fullLongRms) * fullLongAlpha
+                }
+                fullPeakRms = max(0.10, max(bandEnergy, fullPeakRms * fullPeakDecay))
+                let ref = max(0.08, fullPeakRms * 0.65 + fullLongRms * 0.35)
+                let targetLevel: Float
+                if bandEnergy < 0.012 {
+                    targetLevel = 0
+                } else {
+                    let macro = powf(min(1, max(0, fullFastEnv / ref)), 0.90) * 0.40
+                    let dynLift = min(1, max(0, (fullFastEnv - fullMedEnv * 0.94) / max(0.035, ref * 0.38))) * 0.46
+                    let micro = min(1, max(0, fluxSum / 5.5)) * 0.56
+                    targetLevel = min(1, max(0, (macro + dynLift + micro) * (0.74 + 0.36 * sens)))
+                }
+                let outAlpha = targetLevel > fullLevelSmooth ? fullOutAttack : fullOutRelease
+                fullLevelSmooth += (targetLevel - fullLevelSmooth) * outAlpha
+                if wLin > 0.01 {
+                    let bedSharp = sharpNum / wLin
+                    let tSharp: Float
+                    if fluxSum > 0.35 {
+                        let attSharp = fluxSharpNum / fluxSum
+                        let blend = min(0.75, fluxSum / 4.5)
+                        tSharp = bedSharp * (1 - blend) + attSharp * blend
+                    } else {
+                        tSharp = bedSharp
+                    }
+                    fullSharpSmooth += (min(0.92, max(0.08, tSharp)) - fullSharpSmooth) * fullSharpAlpha
+                }
+            }
         }
 
         var bassLevel: Float = 0
@@ -706,6 +800,9 @@ struct HapticBeatAnalyzer {
         if textureEmitCounter >= Self.textureEmitHops {
             textureEmitCounter = 0
             switch mode {
+            case .full:
+                let lvl = max(fullLevelSmooth, percTexLevel * 0.92)
+                onTexture(fftMediaUs, lvl, fullSharpSmooth)
             case .bass:
                 let sharp = min(0.22, max(0.08, 0.10 + bassLevel * 0.08))
                 onTexture(mediaSec, bassLevel, sharp)
@@ -813,7 +910,7 @@ final class MusicHaptics {
     private var beatDuckUntil: TimeInterval = 0
 
     private var enabled = false
-    private var mode: HapticMode = .combo
+    private var mode: HapticMode = .full
     private var intensity: Float = 0.65
     private var playing = false
     private var foreground = true
@@ -1041,7 +1138,12 @@ final class MusicHaptics {
         }
         stateLock.unlock()
 
-        let minTexLevel: Float = mode == .bass ? 0.18 : 0.06
+        let minTexLevel: Float
+        switch mode {
+        case .bass: minTexLevel = 0.18
+        case .full: minTexLevel = 0.05
+        case .beats, .combo: minTexLevel = 0.06
+        }
         let targetLevel = currentTexLevel > minTexLevel ? currentTexLevel : 0
         let levelAlpha: Float = targetLevel > displayedTexLevel ? 0.55 : 0.32
         displayedTexLevel += (targetLevel - displayedTexLevel) * levelAlpha
@@ -1106,6 +1208,7 @@ final class MusicHaptics {
             }
             let scale: Float
             switch mode {
+            case .full: scale = 0.88
             case .bass: scale = 0.85
             case .beats: scale = 0.82
             case .combo: scale = 0.84

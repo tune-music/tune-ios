@@ -75,7 +75,7 @@ struct SoundSettings: Equatable {
     /// Чувствительность к динамике или ударам баса в авто-режимах.
     var eightDSensitivity: Float = 0.65
     var hapticsEnabled = false
-    var hapticsMode: HapticMode = .combo
+    var hapticsMode: HapticMode = .full
     var hapticsIntensity: Float = 0.65
     var hapticsSensitivity: Float = 0.65
     var needsAudioDsp: Bool { (eqEnabled && (gains != .zero || preamp != 1)) || echo > 0 || eightDEnabled }

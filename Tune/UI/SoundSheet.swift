@@ -278,9 +278,16 @@ struct SoundSheet: View {
     private var appleHapticsStatus: String {
         guard player.appleMusicHapticsActive else { return "Выкл." }
         if player.appleMusicHapticsResolving { return "Поиск…" }
-        if player.appleMusicHapticsTrackAvailable == true { return "Активно" }
-        if player.appleMusicHapticsTrackAvailable == false { return "Нет дорожки" }
-        return "Включено"
+        if player.appleMusicHapticsTrackAvailable == true {
+            return player.appleMusicHapticsIsrc.map { "Активно · \($0)" } ?? "Активно"
+        }
+        if player.appleMusicHapticsTrackAvailable == false {
+            return player.appleMusicHapticsIsrc.map { "Нет дорожки · \($0)" } ?? "ISRC не найден"
+        }
+        if let code = player.appleMusicHapticsIsrc {
+            return "ISRC · \(code)"
+        }
+        return player.current != nil ? "ISRC не найден" : "Включено"
     }
 
     @ViewBuilder
