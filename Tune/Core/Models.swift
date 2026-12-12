@@ -76,6 +76,100 @@ struct FadePoints: Codable, Hashable {
     }
 }
 
+struct FadeWindow: Equatable {
+    var outStart: Double
+    var outEnd: Double
+    var inStart: Double
+    var inEnd: Double
+}
+
+enum CrossfadePlanner {
+    private static let spokenTypes: Set<String> = ["podcast", "audiobook", "podcast_episode", "audiobook_chapter"]
+
+    static func window(
+        current: Track,
+        next: Track,
+        currentDuration: Double,
+        nextDuration: Double,
+        setting: Int,
+        mix: Bool
+    ) -> FadeWindow? {
+        guard setting != 0 else { return nil }
+        if current.mediaType.map({ spokenTypes.contains($0) }) == true ||
+           next.mediaType.map({ spokenTypes.contains($0) }) == true {
+            return nil
+        }
+        let currentLength = (currentDuration.isFinite && currentDuration > 0) ? currentDuration : current.duration
+        guard currentLength >= 30 else { return nil }
+        let nextLength = (nextDuration.isFinite && nextDuration > 0) ? nextDuration : next.duration
+        if nextLength > 0 && nextLength < 30 { return nil }
+
+        if setting > 0 {
+            let span = Double(min(max(setting, 1), 12))
+            let outEnd: Double
+            if let markedEnd = current.fade?.outStop,
+               markedEnd >= currentLength * 0.5,
+               markedEnd <= currentLength,
+               currentLength - markedEnd <= 15 {
+                outEnd = markedEnd
+            } else {
+                outEnd = currentLength
+            }
+            let clampedInStart = min(max(next.fade?.inStart ?? 0, 0), 2.5)
+            let inStart = (clampedInStart < 0.08 || (nextLength > 0 && clampedInStart >= nextLength * 0.15)) ? 0 : clampedInStart
+            let outStart = max(0, outEnd - span)
+            guard outEnd - outStart >= 0.3, outStart >= currentLength * 0.5 else { return nil }
+            let inEnd = inStart + (outEnd - outStart)
+            return FadeWindow(outStart: outStart, outEnd: outEnd, inStart: inStart, inEnd: inEnd)
+        }
+
+        if mix, let marked = current.mixFade ?? current.fade {
+            let incoming = next.mixFade ?? next.fade
+            let outEnd = min(max(marked.outStop, 0), currentLength)
+            let outStart = min(max(marked.outStart, 0), outEnd)
+            guard outEnd - outStart >= 0.3, outStart >= currentLength * 0.5 else { return nil }
+            let rawInStart = max(0, incoming?.inStart ?? 0)
+            let inStart = rawInStart < 0.08 ? 0 : rawInStart
+            if nextLength > 0 && inStart >= nextLength { return nil }
+            let outSpan = outEnd - outStart
+            let rawInSpan = incoming.map { $0.inStop - $0.inStart }
+            let inSpan: Double
+            if let rawInSpan, rawInSpan >= 0.4 {
+                inSpan = min(rawInSpan, max(outSpan, 12))
+            } else {
+                inSpan = outSpan
+            }
+            return FadeWindow(outStart: outStart, outEnd: outEnd, inStart: inStart, inEnd: inStart + inSpan)
+        }
+
+        let marked = current.fade
+        let incoming = next.fade
+        let outEnd: Double
+        if let marked, marked.outStop >= currentLength * 0.5 {
+            outEnd = min(marked.outStop, currentLength)
+        } else {
+            outEnd = currentLength
+        }
+        let rawOut = marked.map { max(0, outEnd - $0.outStart) } ?? 4.0
+        let baseOut = min(max(rawOut, 0.4), 6.0)
+        let clampedInStart = min(max(incoming?.inStart ?? 0, 0), 2.5)
+        let inStart = (clampedInStart < 0.08 || (nextLength > 0 && clampedInStart >= nextLength * 0.15)) ? 0 : clampedInStart
+        let rawIn = incoming.map { max(0, $0.inStop - $0.inStart) }
+        let outSpan: Double
+        let inSpan: Double
+        if let rawIn {
+            outSpan = min(baseOut, max(rawIn + 1.2, 1.5))
+            inSpan = min(max(rawIn, min(outSpan, 0.5)), min(outSpan + 1.0, 6.0))
+        } else {
+            outSpan = min(baseOut, 4.0)
+            inSpan = outSpan
+        }
+        let outStart = max(0, outEnd - outSpan)
+        guard outEnd - outStart >= 0.3, outStart >= currentLength * 0.5 else { return nil }
+        return FadeWindow(outStart: outStart, outEnd: outEnd, inStart: inStart, inEnd: inStart + inSpan)
+    }
+}
+
 struct Track: Codable, Hashable, Identifiable {
     var id: String
     var title: String
@@ -122,6 +216,8 @@ struct Track: Codable, Hashable, Identifiable {
     var waveEnergy: Double? = nil
     /// Похожие артисты из метаданных каталога Tune.
     var similarArtists: [String]? = nil
+    /// Тип элемента в Яндекс Музыке ("music", "podcast_episode", "audiobook_chapter", ...).
+    var mediaType: String? = nil
 
     var isCatalog: Bool { catalog == true }
 
