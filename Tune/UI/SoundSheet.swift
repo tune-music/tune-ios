@@ -3,6 +3,7 @@ import SwiftUI
 struct SoundSheet: View {
     @EnvironmentObject private var player: Player
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var pendingSpeed: Float?
     @State private var pendingReverb: Float?
 
@@ -38,7 +39,7 @@ struct SoundSheet: View {
                 Section {
                     if #available(iOS 18.0, *), MusicHaptics.isSupported {
                         HStack {
-                            Label("Apple Music Haptics", systemImage: "apple.haptics.and.music.note")
+                            Label("Apple Music Haptics", systemImage: appleHapticsSymbol)
                                 .foregroundStyle(player.appleMusicHapticsActive ? Theme.accentText : .primary)
                             Spacer()
                             Text(appleHapticsStatus)
@@ -117,6 +118,10 @@ struct SoundSheet: View {
             }
         }
         .tint(Theme.accentText)
+        .onAppear { player.refreshAppleMusicHapticsState() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { player.refreshAppleMusicHapticsState() }
+        }
     }
 
     private var speedSlider: some View {
@@ -273,6 +278,12 @@ struct SoundSheet: View {
                 }
             )
         }
+    }
+
+    private var appleHapticsSymbol: String {
+        guard player.appleMusicHapticsActive else { return "apple.haptics.and.music.note.slash" }
+        if player.appleMusicHapticsTrackAvailable == false { return "apple.haptics.and.exclamationmark.triangle" }
+        return "apple.haptics.and.music.note"
     }
 
     private var appleHapticsStatus: String {
