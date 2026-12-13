@@ -44,6 +44,9 @@ jobs:
           xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -swift-version 5 -parse-as-library \
             Tune/Core/Models.swift Tune/Core/Storage.swift Tune/Core/ExternalLyrics.swift Tune/Core/CatalogCore.swift Tests/CatalogTests.swift -o catalog-tests
           ./catalog-tests
+          xcrun swiftc -target "$(uname -m)-apple-macosx15.0" -swift-version 5 -parse-as-library \
+            Tune/Core/Models.swift Tune/Core/TrackISRC.swift Tests/TrackISRCTests.swift -o isrc-tests
+          ./isrc-tests
 
       - name: Сборка
         run: |
@@ -98,6 +101,7 @@ jobs:
               widget = plistlib.load(file)
 
           assert main["NSSupportsLiveActivities"]
+          assert main["MusicHapticsSupported"] is True
           assert widget["CFBundleIdentifier"] == main["CFBundleIdentifier"] + ".widgets"
           assert widget["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.widgetkit-extension"
           assert (extension / widget["CFBundleExecutable"]).is_file()
