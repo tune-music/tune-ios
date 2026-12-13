@@ -283,22 +283,19 @@ struct SoundSheet: View {
     private var appleHapticsSymbol: String {
         guard player.appleMusicHapticsActive else { return "apple.haptics.and.music.note.slash" }
         if player.appleMusicHapticsTrackAvailable == false { return "apple.haptics.and.exclamationmark.triangle" }
+        if player.appleMusicHapticsTrackAvailable == nil && !player.appleMusicHapticsResolving && player.appleMusicHapticsIsrc == nil && player.current != nil {
+            return "apple.haptics.and.exclamationmark.triangle"
+        }
         return "apple.haptics.and.music.note"
     }
 
     private var appleHapticsStatus: String {
         guard player.appleMusicHapticsActive else { return "Выкл." }
-        if player.appleMusicHapticsResolving { return "Поиск…" }
-        if player.appleMusicHapticsTrackAvailable == true {
-            return player.appleMusicHapticsIsrc.map { "Активно · \($0)" } ?? "Активно"
-        }
-        if player.appleMusicHapticsTrackAvailable == false {
-            return player.appleMusicHapticsIsrc.map { "Нет дорожки · \($0)" } ?? "ISRC не найден"
-        }
-        if let code = player.appleMusicHapticsIsrc {
-            return "ISRC · \(code)"
-        }
-        return player.current != nil ? "ISRC не найден" : "Включено"
+        if player.appleMusicHapticsResolving { return "Проверка…" }
+        if player.appleMusicHapticsTrackAvailable == true { return "Активно" }
+        if player.appleMusicHapticsTrackAvailable == false { return "Нет для трека" }
+        if player.appleMusicHapticsIsrc != nil { return "Включено" }
+        return player.current != nil ? "Нет для трека" : "Включено"
     }
 
     @ViewBuilder
@@ -308,14 +305,14 @@ struct SoundSheet: View {
         } else if #available(iOS 18.0, *) {
             if player.appleMusicHapticsActive {
                 if player.sound.hapticsEnabled {
-                    Text("Apple Music Haptics работает даже в фоне и на экране блокировки. Когда у трека нет системной дорожки, автоматически включается: \(player.sound.hapticsMode.description)")
+                    Text("Работает даже в фоне и на экране блокировки. Если для трека нет Apple Music Haptics, включится встроенная вибрация: \(player.sound.hapticsMode.description)")
                 } else {
-                    Text("Apple Music Haptics включён в системе и работает в фоне. Для остальных треков можно дополнительно включить встроенную вибрацию.")
+                    Text("Работает даже в фоне и на экране блокировки. Для остальных треков можно включить вибрацию в ритм.")
                 }
             } else if player.sound.hapticsEnabled {
-                Text("\(player.sound.hapticsMode.description) Встроенный движок работает при открытом приложении. Для вибрации в фоне включите «Тактильные сигналы музыки» в Настройках iOS → Универсальный доступ.")
+                Text("\(player.sound.hapticsMode.description) Работает при открытом приложении. Для вибрации в фоне включите «Тактильные сигналы музыки» в Настройках → Универсальный доступ.")
             } else {
-                Text("Для работы в фоне на iOS 18+ включите «Тактильные сигналы музыки» в Настройках iOS → Универсальный доступ.")
+                Text("Для вибрации в фоне включите «Тактильные сигналы музыки» в Настройках → Универсальный доступ.")
             }
         } else if player.sound.hapticsEnabled {
             Text("\(player.sound.hapticsMode.description) Работает при открытом приложении.")
