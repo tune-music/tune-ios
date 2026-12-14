@@ -170,6 +170,12 @@ enum CrossfadePlanner {
     }
 }
 
+struct ChartMark: Codable, Hashable {
+    var position: Int
+    var progress: String? = nil
+    var shift: Int = 0
+}
+
 struct Track: Codable, Hashable, Identifiable {
     var id: String
     var title: String
@@ -220,6 +226,8 @@ struct Track: Codable, Hashable, Identifiable {
     var mediaType: String? = nil
     /// Код ISRC записи (если отдан API или найден в фоне для Apple Music Haptics).
     var isrc: String? = nil
+    /// Позиция и динамика трека в Чарте, если трек из чарта.
+    var chart: ChartMark? = nil
 
     var isCatalog: Bool { catalog == true }
 
@@ -256,6 +264,10 @@ struct Track: Codable, Hashable, Identifiable {
     var fullTitle: String {
         guard let version, !version.isEmpty else { return title }
         return "\(title) (\(version))"
+    }
+
+    var copyLabel: String {
+        artists.isEmpty ? fullTitle : "\(artists) — \(fullTitle)"
     }
 }
 

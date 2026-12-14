@@ -2,13 +2,14 @@ import SwiftUI
 
 /// Вкладка результатов поиска: что запрашивать и сколько.
 enum SearchTab: String, CaseIterable, Identifiable {
-    case all, tracks, artists, albums, playlists, podcasts, lyrics
+    case all, downloads, tracks, artists, albums, playlists, podcasts, lyrics
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .all: return "Всё"
+        case .downloads: return "Скачанные"
         case .tracks: return "Треки"
         case .artists: return "Исполнители"
         case .albums: return "Альбомы"
@@ -21,6 +22,7 @@ enum SearchTab: String, CaseIterable, Identifiable {
     var types: String {
         switch self {
         case .all: return "track,album,artist,playlist,podcast,podcast_episode"
+        case .downloads: return "downloaded"
         case .tracks: return "track"
         case .artists: return "artist"
         case .albums: return "album"
@@ -42,6 +44,7 @@ struct SearchScreen: View {
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var session: Session
+    @ObservedObject private var connectivity = Connectivity.shared
     @Environment(\.navigate) private var navigate
     @State private var query = Demo.screen == "search" ? "queen" : ""
     @State private var tab = SearchTab.all
@@ -89,7 +92,7 @@ struct SearchScreen: View {
                     Placeholder(icon: "magnifyingglass", title: "Найдётся всё", text: "Треки, альбомы, исполнители и плейлисты")
                 }
             } else {
-                if tab != .lyrics, suggestedFor == text, !suggestions.isEmpty {
+                if tab != .lyrics, tab != .downloads, suggestedFor == text, !suggestions.isEmpty {
                     hints
                 }
                 tabs
@@ -100,12 +103,12 @@ struct SearchScreen: View {
                 } else if result.isEmpty {
                     Placeholder(
                         icon: "magnifyingglass", title: "Ничего не найдено",
-                        text: tab == .lyrics ? "Попробуйте другую строку из песни." : ""
+                        text: tab == .lyrics ? "Попробуйте другую строку из песни." : (tab == .downloads ? "Скачайте треки для офлайн-поиска." : "")
                     )
                 } else {
                     switch tab {
                     case .all: everything
-                    case .tracks, .lyrics: tracks(result.tracks)
+                    case .downloads, .tracks, .lyrics: tracks(result.tracks)
                     case .artists: grid(result.artists.map { .artist($0) })
                     case .albums: grid(result.albums.map { .album($0) })
                     case .playlists: grid(result.playlists.map { .playlist($0) })
@@ -117,7 +120,7 @@ struct SearchScreen: View {
                         }
                     }
                 }
-                if tab != .all, displayed == request, completedPage >= 0, result.hasMore {
+                if tab != .all, tab != .downloads, displayed == request, completedPage >= 0, result.hasMore {
                     pagination
                 } else if displayed == request, completedPage < 0, !result.isEmpty, let failure {
                     Placeholder(icon: "wifi.slash", title: "Показаны сохранённые результаты", text: failure) { retryCount += 1 }
@@ -133,8 +136,8 @@ struct SearchScreen: View {
         .task(id: [request.text, request.tab.rawValue, String(page), String(retryCount)]) {
             await search(request, page: page)
         }
-        .task(id: request.tab == .lyrics ? "" : request.text) {
-            if request.tab != .lyrics { await suggest() }
+        .task(id: (request.tab == .lyrics || request.tab == .downloads) ? "" : request.text) {
+            if request.tab != .lyrics, request.tab != .downloads { await suggest() }
         }
         .task {
             guard genres.isEmpty else { return }
@@ -283,7 +286,7 @@ struct SearchScreen: View {
     private func suggest() async {
         let asked = text
         suggestions = []
-        guard asked.count > 1, Demo.on || !Settings.offlineMode else {
+        guard asked.count > 1, Demo.on || (!Settings.offlineMode && !connectivity.offline) else {
             suggestions = []
             return
         }
@@ -554,6 +557,68 @@ struct SearchScreen: View {
         }.prefix(12))
     }
 
+    private static func normalize(_ text: String) -> String {
+        let lowered = text.lowercased().replacingOccurrences(of: "ё", with: "е")
+        let scalars = lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(scalars).split(separator: " ").joined(separator: " ")
+    }
+
+    private static func searchDownloaded(_ query: String, in tracks: [Track], tab: SearchTab) -> SearchResult {
+        let cleanQuery = normalize(query)
+        let tokens = cleanQuery.split(separator: " ").map(String.init)
+        guard !tokens.isEmpty, !tracks.isEmpty else { return SearchResult() }
+
+        let matched = tracks.compactMap { track -> (Track, Int)? in
+            let titleNorm = normalize(track.fullTitle)
+            let artistNorm = normalize(track.artists)
+            let albumNorm = normalize(track.albumTitle)
+            let haystack = "\(titleNorm) \(artistNorm) \(albumNorm)"
+            guard tokens.allSatisfy({ haystack.contains($0) }) else { return nil }
+            var score = 0
+            if titleNorm == cleanQuery || artistNorm == cleanQuery { score += 100 }
+            if titleNorm.hasPrefix(cleanQuery) || artistNorm.hasPrefix(cleanQuery) { score += 40 }
+            if titleNorm.contains(cleanQuery) { score += 25 }
+            if artistNorm.contains(cleanQuery) { score += 20 }
+            score += tokens.filter { titleNorm.contains($0) }.count * 5
+            return (track, score)
+        }
+        .sorted { $0.1 > $1.1 }
+        .map(\.0)
+
+        var seenArtists = Set<String>()
+        let artists: [Card] = matched.flatMap(\.artistList).compactMap { ref in
+            guard !ref.name.isEmpty else { return nil }
+            let key = ref.id.isEmpty ? ref.name.lowercased() : ref.id
+            guard seenArtists.insert(key).inserted else { return nil }
+            let norm = normalize(ref.name)
+            guard tokens.allSatisfy({ norm.contains($0) }) else { return nil }
+            return Card(id: ref.id, title: ref.name, subtitle: "Исполнитель", cover: nil)
+        }
+
+        var seenAlbums = Set<String>()
+        let albums: [Card] = matched.compactMap { track in
+            guard let albumId = track.albumId, !albumId.isEmpty, !track.albumTitle.isEmpty, seenAlbums.insert(albumId).inserted else { return nil }
+            let norm = normalize("\(track.albumTitle) \(track.artists)")
+            guard tokens.allSatisfy({ norm.contains($0) }) else { return nil }
+            return Card(id: albumId, title: track.albumTitle, subtitle: track.artists, cover: track.cover)
+        }
+
+        switch tab {
+        case .downloads, .tracks:
+            return SearchResult(tracks: matched)
+        case .artists:
+            return SearchResult(artists: artists)
+        case .albums:
+            return SearchResult(albums: albums)
+        case .podcasts:
+            return SearchResult(episodes: matched.filter { $0.mediaType == "podcast_episode" })
+        case .playlists, .lyrics:
+            return SearchResult()
+        case .all:
+            return SearchResult(tracks: matched, albums: albums, artists: artists)
+        }
+    }
+
     private func search(_ asked: Request, page: Int) async {
         guard asked == request, !Task.isCancelled else { return }
         if displayed != asked {
@@ -564,6 +629,17 @@ struct SearchScreen: View {
         guard !asked.text.isEmpty else { return }
         guard page == completedPage + 1 else { return }
         failure = nil
+        if asked.tab == .downloads {
+            let saved = downloads.tracks
+            let local = await Task.detached(priority: .userInitiated) {
+                Self.searchDownloaded(asked.text, in: saved, tab: .downloads)
+            }.value
+            guard !Task.isCancelled, request == asked else { return }
+            result = local
+            completedPage = 0
+            return
+        }
+        let isOffline = Settings.offlineMode || connectivity.offline
         let cacheKey: SearchCache.Key?
         if !Demo.on, asked.tab != .lyrics, let account = session.profile?.uid {
             cacheKey = SearchCache.Key(account: account, query: asked.text.lowercased(), tab: asked.tab.rawValue,
@@ -578,8 +654,17 @@ struct SearchScreen: View {
                 guard request == asked else { return }
                 if let saved { result = saved }
             }
-            if !Demo.on, Settings.offlineMode, asked.tab != .lyrics {
-                result.hasMore = false
+            if !Demo.on, isOffline, asked.tab != .lyrics {
+                let savedTracks = downloads.tracks
+                let local = await Task.detached(priority: .userInitiated) {
+                    Self.searchDownloaded(asked.text, in: savedTracks, tab: asked.tab)
+                }.value
+                guard !Task.isCancelled, request == asked else { return }
+                var merged = local
+                merged.append(result)
+                merged.best = result.best
+                merged.hasMore = false
+                result = merged
                 completedPage = 0
                 return
             }
@@ -587,7 +672,7 @@ struct SearchScreen: View {
             var byLine: [Track] = []
             var lineError: Error?
             if asked.tab == .lyrics, page == 0 {
-                let tracks = downloads.tracks + (Settings.offlineMode ? [] : player.queue)
+                let tracks = downloads.tracks + (isOffline ? [] : player.queue)
                 let lookup = Task.detached(priority: .userInitiated) {
                     API.searchSavedLyrics(asked.text, in: tracks)
                 }
@@ -597,14 +682,14 @@ struct SearchScreen: View {
                     lookup.cancel()
                 }
                 try Task.checkCancellation()
-                if !Settings.offlineMode || Demo.on {
+                if !isOffline || Demo.on {
                     do {
                         byLine += try await API.shared.searchTracksByLine(asked.text)
                     } catch {
                         lineError = error
                     }
                 }
-                if Settings.offlineMode && !Demo.on {
+                if isOffline && !Demo.on {
                     guard !Task.isCancelled, request == asked else { return }
                     result = SearchResult(tracks: byLine)
                     completedPage = page
@@ -616,6 +701,22 @@ struct SearchScreen: View {
             do {
                 found = try await API.shared.search(asked.text, types: asked.tab.types, filter: asked.tab.filter, page: page, size: 36)
             } catch {
+                if asked.tab != .lyrics, page == 0 {
+                    let savedTracks = downloads.tracks
+                    let local = await Task.detached(priority: .userInitiated) {
+                        Self.searchDownloaded(asked.text, in: savedTracks, tab: asked.tab)
+                    }.value
+                    guard !Task.isCancelled, request == asked else { return }
+                    if !local.isEmpty || connectivity.offline {
+                        var merged = local
+                        merged.append(result)
+                        merged.best = result.best
+                        merged.hasMore = false
+                        result = merged
+                        completedPage = 0
+                        return
+                    }
+                }
                 guard !byLine.isEmpty else { throw error }
                 guard !Task.isCancelled, request == asked else { return }
                 result = SearchResult()

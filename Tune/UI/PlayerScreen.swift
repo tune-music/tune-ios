@@ -130,6 +130,7 @@ private struct PlayerBody: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var router: Router
+    @ObservedObject private var externalAudio = ExternalAudio.shared
     @State private var queue = Demo.screen == "queue"
     @State private var picking: Track?
     @State private var actions = Demo.screen == "actions"
@@ -263,38 +264,46 @@ private struct PlayerBody: View {
         .foregroundStyle(.white)
     }
 
+    private func copyTrackTitle(_ track: Track) {
+        UIPasteboard.general.string = track.copyLabel
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        session.show("Скопировано")
+    }
+
     private func titles(_ track: Track) -> some View {
         HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    // Нажатие на название ведёт к альбому.
-                    Button {
-                        guard let album = track.albumId else { return }
-                        close()
-                        router.push(.album(album))
-                    } label: {
-                        Text(track.fullTitle)
-                            .font(.scaled(size: 22, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    TrackMarks(track: track, size: 16, onDark: true)
-                }
-                // Нажатие на исполнителя ведёт на его страницу.
-                Button {
-                    guard let artist = track.artistList.first(where: { !$0.id.isEmpty }) else { return }
-                    close()
-                    router.push(.artist(artist.id, artist.name))
-                } label: {
-                    Text(track.artists)
-                        .font(.scaled(size: 17))
-                        .foregroundStyle(.white.opacity(0.65))
+                    // Нажатие на название ведёт к альбому, долгое нажатие копирует «Исполнитель — Название».
+                    Text(track.fullTitle)
+                        .font(.scaled(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard let album = track.albumId else { return }
+                            close()
+                            router.push(.album(album))
+                        }
+                        .onLongPressGesture(minimumDuration: 0.45) {
+                            copyTrackTitle(track)
+                        }
+                    TrackMarks(track: track, size: 16, onDark: true)
                 }
-                .buttonStyle(.plain)
+                // Нажатие на исполнителя ведёт на его страницу, долгое нажатие копирует «Исполнитель — Название».
+                Text(track.artists)
+                    .font(.scaled(size: 17))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard let artist = track.artistList.first(where: { !$0.id.isEmpty }) else { return }
+                        close()
+                        router.push(.artist(artist.id, artist.name))
+                    }
+                    .onLongPressGesture(minimumDuration: 0.45) {
+                        copyTrackTitle(track)
+                    }
             }
             Spacer(minLength: 8)
             let disliked = session.disliked.contains(track.id)
@@ -364,8 +373,9 @@ private struct PlayerBody: View {
     private func statusIcons(_ track: Track) -> some View {
         let isCatalog = Uncensor.shared.displaysCatalogBadge(for: track)
         let hasUncensor = !isCatalog && (Uncensor.shared.has(track.id) || player.audibleVersion == .uncensored)
+        let externalSource = externalAudio.activeSources[track.id]
         let hasSound = player.sound.needsAudioMix || player.sound.speed != 1
-        if hasUncensor || hasSound || sleeping {
+        if hasUncensor || externalSource != nil || hasSound || sleeping {
             HStack(spacing: 6) {
                 if hasUncensor {
                     let uncensored = player.audibleVersion == .uncensored
@@ -383,6 +393,24 @@ private struct PlayerBody: View {
                     .buttonStyle(.plain)
                     .disabled(!canSwitch)
                     .accessibilityLabel(uncensored ? "Версия без цензуры" : "Версия Яндекса")
+                }
+                if let externalSource {
+                    Button {
+                        session.show("Играет из \(externalSource.displayName)")
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(externalSource.shortName)
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 7)
+                        .frame(height: 20)
+                        .background(Theme.accent.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Источник: \(externalSource.displayName)")
                 }
                 if hasSound {
                     Button {

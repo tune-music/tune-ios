@@ -233,12 +233,20 @@ final class Player: NSObject, ObservableObject {
 
     // MARK: - Запуск
 
+    static func canPlay(_ track: Track, offline: Bool, downloaded: Bool? = nil) -> Bool {
+        let isDownloaded = downloaded ?? Downloads.shared.has(track.id)
+        if offline {
+            return isDownloaded || Uncensor.shared.localAudio(track.id) != nil
+        }
+        return !track.unavailable || track.uncensored || track.isCatalog || isDownloaded ||
+            Uncensor.shared.hasAudio(track.id) || (Settings.externalFallback && !track.title.isEmpty && !track.isCatalog)
+    }
+
     /// Играет список с трека start. Недоступные треки в очередь не попадают.
     func play(_ tracks: [Track], at start: Int = 0, context: PlayContext, shuffled: Bool = false) {
-        let downloads = Downloads.shared
+        let offline = Connectivity.shared.offline || Settings.offlineMode
         func playable(_ track: Track) -> Bool {
-            if Connectivity.shared.offline { return downloads.has(track.id) || Uncensor.shared.localAudio(track.id) != nil }
-            return !track.unavailable || track.uncensored || track.isCatalog || downloads.has(track.id) || Uncensor.shared.hasAudio(track.id)
+            Self.canPlay(track, offline: offline)
         }
         guard !tracks.isEmpty else { return }
         if !shuffled {
@@ -577,25 +585,49 @@ final class Player: NSObject, ObservableObject {
     /// скачиваются целиком.
     private func makeItem(_ track: Track, viaFile: Bool = false, version: TrackFiles.Version? = nil) async throws -> (AVPlayerItem, TrackFiles.Version?) {
         if let version {
+            ExternalAudio.shared.clearActive(track.id)
             let file = try await TrackFiles.versionFile(for: track, version: version, quality: Settings.streamQuality)
             return (await localAudioItem(file), version)
         }
         if let file = Uncensor.shared.localAudio(track.id) {
+            ExternalAudio.shared.clearActive(track.id)
             return (await localAudioItem(file), .uncensored)
         }
         if let file = Downloads.shared.fileURL(for: track.id) {
+            ExternalAudio.shared.clearActive(track.id)
             return (await localAudioItem(file), Downloads.shared.version(for: track.id))
         }
         if Uncensor.shared.hasAudio(track.id),
            let file = TrackFiles.existing(id: TrackFiles.Version.uncensored.cacheID(track.id, tag: Uncensor.shared.audioCacheTag(for: track.id)), in: Storage.stream) {
+            ExternalAudio.shared.clearActive(track.id)
             return (await localAudioItem(file), .uncensored)
         }
         if (!Uncensor.shared.hasAudio(track.id) || Connectivity.shared.offline),
            let file = TrackFiles.existing(id: track.id, in: Storage.stream) {
+            ExternalAudio.shared.clearActive(track.id)
             return (await localAudioItem(file), nil)
         }
         guard !Connectivity.shared.offline else { throw APIError.network("") }
-        let source = try await TrackFiles.source(for: track, quality: Settings.streamQuality)
+        if track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id) {
+            guard Settings.externalFallback && !Settings.offlineMode else { throw APIError.server("Этот трек недоступен") }
+            return try await makeExternalItem(track, viaFile: viaFile)
+        }
+        let source: TrackSource
+        do {
+            source = try await TrackFiles.source(for: track, quality: Settings.streamQuality)
+        } catch let error as APIError {
+            if case .needLogin = error { throw error }
+            if Settings.externalFallback && !Settings.offlineMode && !track.isCatalog {
+                return try await makeExternalItem(track, viaFile: viaFile)
+            }
+            throw error
+        } catch {
+            if Settings.externalFallback && !Settings.offlineMode && !track.isCatalog {
+                return try await makeExternalItem(track, viaFile: viaFile)
+            }
+            throw error
+        }
+        ExternalAudio.shared.clearActive(track.id)
         if !source.needsFile, !viaFile, !sound.needsAudioMix, let url = source.urls.first {
             let asset = AVURLAsset(url: url, options: ["AVURLAssetOutOfBandMIMETypeKey": source.mime])
             let item = AVPlayerItem(asset: asset)
@@ -606,6 +638,34 @@ final class Player: NSObject, ObservableObject {
         let file = try await TrackFiles.download(id: cacheID, from: source, to: Storage.stream)
         Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
         return (await localAudioItem(file), source.version)
+    }
+
+    private func makeExternalItem(_ track: Track, viaFile: Bool) async throws -> (AVPlayerItem, TrackFiles.Version?) {
+        guard let hit = await ExternalAudio.shared.resolve(track) else {
+            throw APIError.server("Трек не найден в других сервисах")
+        }
+        if !viaFile && !sound.needsAudioMix {
+            let options: [String: Any]? = hit.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": hit.headers]
+            let asset = AVURLAsset(url: hit.url, options: options)
+            let item = AVPlayerItem(asset: asset)
+            item.audioTimePitchAlgorithm = sound.pitchAlgorithm
+            return (item, nil)
+        }
+        var req = URLRequest(url: hit.url)
+        for (k, v) in hit.headers { req.setValue(v, forHTTPHeaderField: k) }
+        let (temp, response) = try await URLSession.shared.download(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 200
+        guard (200..<300).contains(code) else {
+            try? FileManager.default.removeItem(at: temp)
+            throw APIError.server("Не удалось загрузить аудиофайл")
+        }
+        let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+        let ext = mime.contains("mp4") || mime.contains("m4a") ? "m4a" : "mp3"
+        let dest = Storage.stream.appendingPathComponent("ext-\(track.id).\(ext)")
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: temp, to: dest)
+        Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
+        return (await localAudioItem(dest), nil)
     }
 
     private func localAudioItem(_ url: URL) async -> AVPlayerItem {

@@ -597,6 +597,13 @@ struct TrackMenu: View {
                 Label("Поделиться", systemImage: "square.and.arrow.up")
             }
         }
+        Button {
+            UIPasteboard.general.string = track.copyLabel
+            session.show("Скопировано")
+            done()
+        } label: {
+            Label("Скопировать исполнителя и название", systemImage: "doc.on.doc")
+        }
         if let onRemove {
             Divider()
             Button(role: .destructive, action: onRemove) {
@@ -676,6 +683,7 @@ struct TrackRow: View {
     var onRemove: (() -> Void)?
     var historySource: String? = nil
     var badge: String? = nil
+    var showChart = false
     let action: () -> Void
 
     @State private var playback: RowPlayback
@@ -695,6 +703,7 @@ struct TrackRow: View {
         onRemove: (() -> Void)? = nil,
         historySource: String? = nil,
         badge: String? = nil,
+        showChart: Bool = false,
         action: @escaping () -> Void
     ) {
         self.track = track
@@ -703,6 +712,7 @@ struct TrackRow: View {
         self.onRemove = onRemove
         self.historySource = historySource
         self.badge = badge
+        self.showChart = showChart
         self.action = action
         let now = Player.shared.now
         let initialPlayback: RowPlayback = now.id == track.id ? (now.playing ? .playing : .paused) : .other
@@ -714,7 +724,7 @@ struct TrackRow: View {
     }
 
     private var dimmed: Bool {
-        (track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id) && !downloaded)
+        (!Player.canPlay(track, offline: Connectivity.shared.offline || Settings.offlineMode, downloaded: downloaded))
             || (fadesDisliked && disliked)
     }
 
@@ -723,6 +733,9 @@ struct TrackRow: View {
         HStack(spacing: 4) {
             Button(action: action) {
                 HStack(spacing: 12) {
+                    if showChart, number == nil, let chart = track.chart {
+                        chartRankView(chart, playing: playing)
+                    }
                     lead(playing)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -871,6 +884,36 @@ struct TrackRow: View {
 }
 
 extension TrackRow {
+    @ViewBuilder
+    fileprivate func chartRankView(_ chart: ChartMark, playing: Bool) -> some View {
+        VStack(spacing: 1) {
+            Text("\(chart.position)")
+                .font(.scaled(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(playing ? Theme.accentText : Theme.text)
+            switch chart.progress {
+            case "up":
+                Image(systemName: "arrowtriangle.up.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(.green)
+            case "down":
+                Image(systemName: "arrowtriangle.down.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(.red)
+            case "new":
+                Text("NEW")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(Theme.accentText)
+            case "same":
+                Text("—")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.dim)
+            default:
+                EmptyView()
+            }
+        }
+        .frame(width: 28)
+    }
+
     /// Слева обложка, а в альбоме — номер трека. У играющего трека вместо них значок.
     @ViewBuilder
     fileprivate func lead(_ playing: Bool) -> some View {
