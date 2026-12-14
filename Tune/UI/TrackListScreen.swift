@@ -1897,33 +1897,7 @@ struct ArtistScreen: View {
                 if let release = page.latestRelease {
                     shelf("Последний релиз", [.album(release)])
                 }
-                let isOffline = offlineFallback || connectivity.offline || Settings.offlineMode
-                let savedArtistTracks = isOffline ? Downloads.shared.tracks(forArtist: id, name: page.name) : []
-                if isOffline, !savedArtistTracks.isEmpty {
-                    heading("Скачанные треки")
-                    ForEach(Array(savedArtistTracks.enumerated()), id: \.offset) { index, track in
-                        TrackRow(track: track) {
-                            player.play(savedArtistTracks, at: index, context: PlayContext(kind: "artist", item: id, name: page.name))
-                        }
-                    }
-                } else if !page.popular.isEmpty {
-                    heading("Популярные треки", more: .artistTracks(id, page.name, page.cover))
-                    if !filters.isEmpty {
-                        TrackFilterBar(filters: filters, selected: $selectedFilter)
-                    }
-                    let filteredPopular: [Track] = {
-                        if let selectedFilter, let filter = filters.first(where: { $0.id == selectedFilter }) {
-                            return page.popular.filter { filter.trackIds.contains($0.id) }
-                        }
-                        return Array(page.popular.prefix(5))
-                    }()
-                    let playSource = selectedFilter == nil ? page.popular : filteredPopular
-                    ForEach(Array(filteredPopular.enumerated()), id: \.offset) { index, track in
-                        TrackRow(track: track) {
-                            player.play(playSource, at: index, context: PlayContext(kind: "artist", item: id, name: page.name))
-                        }
-                    }
-                }
+                tracksSection(page)
                 if let extraTracks = page.extraTracks, !extraTracks.isEmpty {
                     heading("Добавленные треки", more: .artistTracks(id, page.name, page.cover))
                     let shown = Array(extraTracks.prefix(5))
@@ -2073,6 +2047,39 @@ struct ArtistScreen: View {
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
         .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 6, trailing: 16))
+    }
+
+    @ViewBuilder
+    private func tracksSection(_ page: ArtistPage) -> some View {
+        let isOffline = offlineFallback || connectivity.offline || Settings.offlineMode
+        let savedArtistTracks = isOffline ? Downloads.shared.tracks(forArtist: id, name: page.name) : []
+        if isOffline, !savedArtistTracks.isEmpty {
+            heading("Скачанные треки")
+            ForEach(Array(savedArtistTracks.enumerated()), id: \.offset) { index, track in
+                TrackRow(track: track) {
+                    player.play(savedArtistTracks, at: index, context: PlayContext(kind: "artist", item: id, name: page.name))
+                }
+            }
+        } else if !page.popular.isEmpty {
+            heading("Популярные треки", more: .artistTracks(id, page.name, page.cover))
+            if !filters.isEmpty {
+                TrackFilterBar(filters: filters, selected: $selectedFilter)
+            }
+            let filteredPopular = popularSlice(page.popular)
+            let playSource = selectedFilter == nil ? page.popular : filteredPopular
+            ForEach(Array(filteredPopular.enumerated()), id: \.offset) { index, track in
+                TrackRow(track: track) {
+                    player.play(playSource, at: index, context: PlayContext(kind: "artist", item: id, name: page.name))
+                }
+            }
+        }
+    }
+
+    private func popularSlice(_ popular: [Track]) -> [Track] {
+        if let selectedFilter, let filter = filters.first(where: { $0.id == selectedFilter }) {
+            return popular.filter { filter.trackIds.contains($0.id) }
+        }
+        return Array(popular.prefix(5))
     }
 
     private func load() async {
