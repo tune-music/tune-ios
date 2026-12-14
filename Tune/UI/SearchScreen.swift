@@ -557,13 +557,13 @@ struct SearchScreen: View {
         }.prefix(12))
     }
 
-    private static func normalize(_ text: String) -> String {
+    nonisolated private static func normalize(_ text: String) -> String {
         let lowered = text.lowercased().replacingOccurrences(of: "ё", with: "е")
         let scalars = lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
         return String(scalars).split(separator: " ").joined(separator: " ")
     }
 
-    private static func searchDownloaded(_ query: String, in tracks: [Track], tab: SearchTab) -> SearchResult {
+    nonisolated private static func searchDownloaded(_ query: String, in tracks: [Track], tab: SearchTab) -> SearchResult {
         let cleanQuery = normalize(query)
         let tokens = cleanQuery.split(separator: " ").map(String.init)
         guard !tokens.isEmpty, !tracks.isEmpty else { return SearchResult() }

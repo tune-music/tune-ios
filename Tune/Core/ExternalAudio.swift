@@ -249,8 +249,10 @@ final class ExternalAudio: ObservableObject {
 
     private func tryPiped(mirror: String, track: Track, query: String) async -> ExternalAudioHit? {
         let encoded = encode(query)
-        let searchJSON = await getJSON("\(mirror)/search?q=\(encoded)&filter=music_songs")
-            ?? (await getJSON("\(mirror)/search?q=\(encoded)&filter=videos"))
+        var searchJSON = await getJSON("\(mirror)/search?q=\(encoded)&filter=music_songs")
+        if searchJSON == nil {
+            searchJSON = await getJSON("\(mirror)/search?q=\(encoded)&filter=videos")
+        }
         guard let search = searchJSON, search.isObject else { return nil }
         let candidates: [ExternalAudioCandidate] = search["items"].array.compactMap { item in
             guard let rawURL = item["url"].string, let title = item["title"].string else { return nil }
