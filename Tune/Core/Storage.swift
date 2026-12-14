@@ -87,16 +87,10 @@ enum Settings {
         set { defaults.set(newValue, forKey: "catalog") }
     }
 
-    /// Автопоиск недоступных треков через YouTube Music, SoundCloud и зеркала Piped / Invidious.
+    /// Автопоиск недоступных треков в открытых музыкальных каталогах и SoundCloud.
     static var externalFallback: Bool {
         get { defaults.object(forKey: "externalFallback") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "externalFallback") }
-    }
-
-    /// Зеркало Piped или Invidious для поиска недоступных треков.
-    static var externalMirror: String {
-        get { defaults.string(forKey: "externalMirror") ?? "" }
-        set { defaults.set(newValue, forKey: "externalMirror") }
     }
 
     /// Плавный переход между треками: −1 — «Авто» по точкам Яндекса, 0 — выключен,
