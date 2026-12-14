@@ -15,6 +15,7 @@ final class Downloads: ObservableObject {
         var sourceURL: String? = nil
         var audioRev: String? = nil
         var audioDurationMs: Int? = nil
+        var externalSource: String? = nil
     }
 
     /// То, что переживает перезапуск: недокачанное и то, что скачать не вышло.
@@ -169,6 +170,11 @@ final class Downloads: ObservableObject {
         return entry.version ?? ((entry.track.uncensored || entry.track.isCatalog) ? .uncensored : .yandex)
     }
 
+    func externalSource(for id: String) -> ExternalAudioSource? {
+        guard let raw = entries.first(where: { $0.track.id == id })?.externalSource else { return nil }
+        return ExternalAudioSource(rawValue: raw)
+    }
+
     func isBusy(_ id: String) -> Bool {
         active[id] != nil
     }
@@ -185,7 +191,8 @@ final class Downloads: ObservableObject {
     func download(_ list: [Track]) {
         var added = false
         for track in list where !has(track.id) && active[track.id] == nil
-            && !(track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id)) {
+            && !(track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id)
+                && !(Settings.externalFallback && !track.title.isEmpty)) {
             active[track.id] = 0
             failed.removeAll { $0.id == track.id }
             queue.append(track)
@@ -376,20 +383,83 @@ final class Downloads: ObservableObject {
         }
     }
 
+    private func downloadExternal(_ track: Track, progress: @escaping (Double) -> Void) async throws -> (URL, ExternalAudioSource) {
+        let cacheID = "ext-\(track.id)"
+        if let cached = TrackFiles.existing(id: cacheID, in: Storage.stream) {
+            let source = TrackSource(urls: [cached], key: nil, needsFile: false)
+            let file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: progress)
+            TrackFiles.remove(id: cacheID, in: Storage.stream)
+            let src = ExternalAudio.shared.savedSource(track.id) ?? .lMusic
+            return (file, src)
+        }
+        guard let hit = await ExternalAudio.shared.resolve(track) else {
+            throw TuneError("Трек не найден в других сервисах")
+        }
+        let file: URL
+        if hit.isHls {
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp3")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
+            guard let ext = TrackFiles.format(of: temp) else {
+                throw TuneError("Файл трека не похож на аудио")
+            }
+            TrackFiles.remove(id: track.id, in: Storage.tracks)
+            let target = Storage.tracks.appendingPathComponent("\(track.id).\(ext)")
+            try FileManager.default.moveItem(at: temp, to: target)
+            progress(1)
+            file = target
+        } else {
+            let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
+            file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: progress)
+        }
+        ExternalAudio.shared.rememberSource(track.id, source: hit.source)
+        return (file, hit.source)
+    }
+
     private func fetch(_ track: Track) async {
         do {
-            let source = try await TrackFiles.source(for: track, quality: Settings.downloadQuality)
-            let file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks) { value in
+            let reportProgress: (Double) -> Void = { value in
                 Task { @MainActor [weak self] in
                     // Экран перерисовывается не на каждый пакет, а раз в 4 %.
                     guard let self, let shown = self.active[track.id], value - shown >= 0.04 else { return }
                     self.active[track.id] = value
                 }
             }
+            let file: URL
+            let sourceVersion: TrackFiles.Version
+            let extSource: ExternalAudioSource?
+            if track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id) {
+                guard Settings.externalFallback else { throw TuneError("Трек недоступен") }
+                let (extFile, src) = try await downloadExternal(track, progress: reportProgress)
+                file = extFile
+                sourceVersion = .yandex
+                extSource = src
+            } else {
+                do {
+                    let source = try await TrackFiles.source(for: track, quality: Settings.downloadQuality)
+                    file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: reportProgress)
+                    sourceVersion = source.version
+                    extSource = nil
+                } catch let err {
+                    if err is CancellationError { throw err }
+                    if let apiErr = err as? APIError {
+                        if apiErr.isNetwork { throw err }
+                        if case .needLogin = apiErr { throw err }
+                    }
+                    if Settings.externalFallback && !track.isCatalog && !track.title.isEmpty {
+                        let (extFile, src) = try await downloadExternal(track, progress: reportProgress)
+                        file = extFile
+                        sourceVersion = .yandex
+                        extSource = src
+                    } else {
+                        throw err
+                    }
+                }
+            }
             let updatedTrack = Uncensor.shared.refreshTrackMetadata(track)
-            let canonURL = source.version == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
-            let canonRev = source.version == .uncensored ? Uncensor.shared.canonicalAudioRev(for: track.id) : nil
-            let canonDur = source.version == .uncensored
+            let canonURL = sourceVersion == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
+            let canonRev = sourceVersion == .uncensored ? Uncensor.shared.canonicalAudioRev(for: track.id) : nil
+            let canonDur = sourceVersion == .uncensored
                 ? (Uncensor.shared.canonicalAudioDurationMs(for: track.id) ?? (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil))
                 : (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil)
             await ImageLoader.shared.pin(updatedTrack.cover)
@@ -401,10 +471,11 @@ final class Downloads: ObservableObject {
                     file: file.lastPathComponent,
                     bytes: bytes,
                     date: keptDate,
-                    version: source.version,
+                    version: sourceVersion,
                     sourceURL: canonURL,
                     audioRev: canonRev,
-                    audioDurationMs: canonDur
+                    audioDurationMs: canonDur,
+                    externalSource: extSource?.rawValue
                 )
             } else {
                 entries.insert(
@@ -413,10 +484,11 @@ final class Downloads: ObservableObject {
                         file: file.lastPathComponent,
                         bytes: bytes,
                         date: Date(),
-                        version: source.version,
+                        version: sourceVersion,
                         sourceURL: canonURL,
                         audioRev: canonRev,
-                        audioDurationMs: canonDur
+                        audioDurationMs: canonDur,
+                        externalSource: extSource?.rawValue
                     ),
                     at: 0
                 )
@@ -424,6 +496,7 @@ final class Downloads: ObservableObject {
             files[track.id] = file.lastPathComponent
             downloadedIds.insert(track.id)
             removeUncensoredStreamCache(for: track.id)
+            TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
             pendingAssets.insert(track.id)
             deferredAssets.remove(track.id)
             checkedLyrics.removeValue(forKey: track.id)

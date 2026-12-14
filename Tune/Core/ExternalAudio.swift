@@ -107,6 +107,27 @@ final class ExternalAudio: ObservableObject {
         activeSources.removeAll()
     }
 
+    func setActive(_ trackID: String, source: ExternalAudioSource) {
+        activeSources[trackID] = source
+    }
+
+    func rememberSource(_ trackID: String, source: ExternalAudioSource) {
+        UserDefaults.standard.set(source.rawValue, forKey: "extSrc:\(trackID)")
+        activeSources[trackID] = source
+    }
+
+    func savedSource(_ trackID: String) -> ExternalAudioSource? {
+        guard let raw = UserDefaults.standard.string(forKey: "extSrc:\(trackID)") else { return nil }
+        return ExternalAudioSource(rawValue: raw)
+    }
+
+    @discardableResult
+    func restoreSource(_ trackID: String) -> ExternalAudioSource? {
+        guard let source = savedSource(trackID) else { return nil }
+        activeSources[trackID] = source
+        return source
+    }
+
     nonisolated static func unescapeHtml(_ text: String) -> String {
         guard text.contains("&") else { return text }
         var result = text

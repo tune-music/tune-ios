@@ -9,6 +9,7 @@ struct TrackSource {
     var needsFile: Bool
     var codec = "mp3"
     var version: TrackFiles.Version = .yandex
+    var headers: [String: String] = [:]
 
     /// Тип содержимого для плеера: сервер Яндекса отдаёт поток как application/octet-stream,
     /// и без подсказки AVPlayer его не играет.
@@ -98,6 +99,9 @@ enum TrackFiles {
                 }
                 var request = URLRequest(url: url)
                 request.timeoutInterval = 60
+                for (k, v) in source.headers {
+                    request.setValue(v, forHTTPHeaderField: k)
+                }
                 // Скачивание «насовсем» идёт через фоновую сессию: оно продолжается и при
                 // свёрнутом приложении. Файлы для немедленной игры качаются как раньше.
                 let keeps = directory == Storage.tracks
@@ -168,7 +172,7 @@ enum TrackFiles {
     }
 
     /// Формат по первым байтам: в списке FckCensor встречаются и m4a под видом mp3.
-    private static func format(of file: URL) -> String? {
+    static func format(of file: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         guard let head = try? handle.read(upToCount: 12), head.count >= 12 else { return nil }
