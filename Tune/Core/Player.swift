@@ -644,12 +644,18 @@ final class Player: NSObject, ObservableObject {
         guard let hit = await ExternalAudio.shared.resolve(track) else {
             throw APIError.server("Трек не найден в других сервисах")
         }
-        if !viaFile && !sound.needsAudioMix {
+        if !viaFile && !sound.needsAudioMix && (hit.supportsRange || hit.isHls) {
             let options: [String: Any]? = hit.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": hit.headers]
             let asset = AVURLAsset(url: hit.url, options: options)
             let item = AVPlayerItem(asset: asset)
             item.audioTimePitchAlgorithm = sound.pitchAlgorithm
             return (item, nil)
+        }
+        if hit.isHls {
+            let dest = Storage.stream.appendingPathComponent("ext-\(track.id).mp3")
+            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: dest)
+            Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
+            return (await localAudioItem(dest), nil)
         }
         var req = URLRequest(url: hit.url)
         for (k, v) in hit.headers { req.setValue(v, forHTTPHeaderField: k) }
