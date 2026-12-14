@@ -49,6 +49,20 @@ final class Downloads: ObservableObject {
     var tracks: [Track] { entries.map(\.track) }
     var totalBytes: Int64 { entries.reduce(0) { $0 + $1.bytes } }
 
+    func tracks(forArtist id: String, name: String) -> [Track] {
+        tracks.filter { track in
+            track.artistList.contains { artist in
+                (!id.isEmpty && artist.id == id) ||
+                    (!name.isEmpty && artist.name.caseInsensitiveCompare(name) == .orderedSame)
+            } || (!name.isEmpty && track.artists.localizedCaseInsensitiveContains(name))
+        }
+    }
+
+    func tracks(forAlbum id: String) -> [Track] {
+        guard !id.isEmpty else { return [] }
+        return tracks.filter { $0.albumId == id }
+    }
+
     /// Загрузки ждут Wi-Fi: так выбрано в настройках.
     var holding: Bool { Settings.wifiOnly && cellular }
 

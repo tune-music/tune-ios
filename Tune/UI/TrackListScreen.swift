@@ -220,7 +220,24 @@ final class TrackListModel: ObservableObject {
         } catch {
             if Task.isCancelled { return }
             if tracks.isEmpty {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let fallback: [Track]
+                switch kind {
+                case .album(let id):
+                    fallback = await MainActor.run { Downloads.shared.tracks(forAlbum: id) }
+                    if title.isEmpty, let first = fallback.first, !first.albumTitle.isEmpty { title = first.albumTitle }
+                case .artist(let id, let name, _), .artistFamiliar(let id, let name, _, _):
+                    fallback = await MainActor.run { Downloads.shared.tracks(forArtist: id, name: name) }
+                    if title.isEmpty { title = name }
+                default:
+                    fallback = []
+                }
+                if !fallback.isEmpty {
+                    applyTracks(fallback)
+                    if cover == nil { cover = fallback.first(where: { $0.cover != nil })?.cover }
+                    loaded = true
+                } else {
+                    self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }
             }
         }
     }
@@ -993,7 +1010,8 @@ struct TrackListScreen: View {
 
     private func regularRow(_ track: Track, index: Int, tracks: [Track]) -> some View {
         TrackRow(track: track, number: number(index), fadesDisliked: kind != .disliked,
-                 onRemove: own ? { remove(track) } : nil, historySource: model.historySources[track.id]) {
+                 onRemove: own ? { remove(track) } : nil, historySource: model.historySources[track.id],
+                 showChart: plainOrder) {
             player.play(tracks, at: index, context: context)
         }
     }
@@ -1823,8 +1841,10 @@ struct ArtistScreen: View {
 
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var session: Session
+    @ObservedObject private var connectivity = Connectivity.shared
     @Environment(\.navigate) private var navigate
     @State private var page: ArtistPage?
+    @State private var offlineFallback = false
     @State private var expanded = false
     @State private var error: String?
     @State private var tone = Theme.tone
@@ -1877,7 +1897,16 @@ struct ArtistScreen: View {
                 if let release = page.latestRelease {
                     shelf("Последний релиз", [.album(release)])
                 }
-                if !page.popular.isEmpty {
+                let isOffline = offlineFallback || connectivity.offline || Settings.offlineMode
+                let savedArtistTracks = isOffline ? Downloads.shared.tracks(forArtist: id, name: page.name) : []
+                if isOffline, !savedArtistTracks.isEmpty {
+                    heading("Скачанные треки")
+                    ForEach(Array(savedArtistTracks.enumerated()), id: \.offset) { index, track in
+                        TrackRow(track: track) {
+                            player.play(savedArtistTracks, at: index, context: PlayContext(kind: "artist", item: id, name: page.name))
+                        }
+                    }
+                } else if !page.popular.isEmpty {
                     heading("Популярные треки", more: .artistTracks(id, page.name, page.cover))
                     if !filters.isEmpty {
                         TrackFilterBar(filters: filters, selected: $selectedFilter)
@@ -2056,6 +2085,7 @@ struct ArtistScreen: View {
         }
         do {
             let fresh = try await API.shared.artist(id: id, includeExtras: true)
+            offlineFallback = false
             page = fresh
             if !Demo.on {
                 Task.detached(priority: .utility) { Storage.save(fresh, file) }
@@ -2064,7 +2094,25 @@ struct ArtistScreen: View {
             if Task.isCancelled { return }
             // Сохранённая страница остаётся на экране, даже если обновить её не вышло.
             if page == nil {
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let savedTracks = Downloads.shared.tracks(forArtist: id, name: name)
+                if !savedTracks.isEmpty {
+                    var seenAlbums = Set<String>()
+                    let albums: [Card] = savedTracks.compactMap { track in
+                        guard let albumId = track.albumId, !albumId.isEmpty, seenAlbums.insert(albumId).inserted else { return nil }
+                        let albumName = track.albumTitle.isEmpty ? "Альбом" : track.albumTitle
+                        return Card(id: albumId, title: albumName, subtitle: track.artists, cover: track.cover)
+                    }
+                    offlineFallback = true
+                    page = ArtistPage(
+                        id: id,
+                        name: name,
+                        cover: savedTracks.first(where: { $0.cover != nil })?.cover,
+                        popular: savedTracks,
+                        albums: albums
+                    )
+                } else {
+                    self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }
             }
         }
     }

@@ -265,7 +265,8 @@ final class API {
         var items: [HomeItem] = []
         // Чарт приходит плейлистом внутри chart.
         let chart = value["chart"]
-        if chart.isObject, let owner = chart["uid"].idText, let playlist = parsePlaylist(chart, owner: owner) {
+        if chart.isObject, let owner = chart["uid"].idText ?? chart["owner"]["uid"].idText,
+           let playlist = parsePlaylist(chart, owner: owner) {
             items.append(.playlist(playlist))
         }
         for release in value["newReleases"].array {
@@ -482,7 +483,23 @@ final class API {
         let remoteTracks: [Track] = value["tracks"].array.compactMap { entry in
             guard var track = Self.parseTrack(entry["track"]) else { return nil }
             track.addedAt = parseDate(entry["timestamp"])
+            let chartObj = entry["chart"].isObject ? entry["chart"] : entry["chartPosition"]
+            track.chart = Self.parseChartMark(chartObj)
             return track
+        }
+        let pageTitle = value["title"].string ?? playlist.title
+        let isChart = pageTitle.localizedCaseInsensitiveContains("чарт") ||
+            (playlist.owner == "414787002" && playlist.kind == "1076")
+        let enrichedRemote: [Track]
+        if isChart, remoteTracks.allSatisfy({ $0.chart == nil }) {
+            let marks = await chartMarks()
+            enrichedRemote = marks.isEmpty ? remoteTracks : remoteTracks.enumerated().map { index, item in
+                var copy = item
+                copy.chart = marks[item.id] ?? ChartMark(position: index + 1)
+                return copy
+            }
+        } else {
+            enrichedRemote = remoteTracks
         }
         var localTimed = CatalogLibraryStore.shared.playlistTrackEntries(owner: playlist.owner, kind: playlist.kind)
         var isOwnLikes = false
@@ -496,7 +513,7 @@ final class API {
         }
         let mergedTracks: [Track]
         if localTimed.isEmpty {
-            mergedTracks = remoteTracks
+            mergedTracks = enrichedRemote
         } else {
             let localDates: [String: Date] = Dictionary(
                 localTimed.compactMap { e in e.ts.map { (e.id, Date(timeIntervalSince1970: Double($0))) } },
@@ -511,7 +528,7 @@ final class API {
             }
             mergedTracks = CatalogMerge.mergeTimedPlaylist(
                 local: stampedLocal,
-                remote: remoteTracks.map { (item: $0, date: $0.addedAt) },
+                remote: enrichedRemote.map { (item: $0, date: $0.addedAt) },
                 forceDesc: isOwnLikes,
                 id: { $0.id }
             )
@@ -1617,6 +1634,42 @@ final class API {
 
     // MARK: - Главная
 
+    private static func parseChartMark(_ value: JSON) -> ChartMark? {
+        guard value.isObject, let position = value["position"].int, position > 0 else { return nil }
+        return ChartMark(
+            position: position,
+            progress: value["progress"].string?.lowercased(),
+            shift: value["shift"].int ?? 0
+        )
+    }
+
+    private func chartPayload() async -> JSON? {
+        for path in ["landing3/chart", "landing3/chart/russia"] {
+            if let root = try? result(await get(path)), root["chart"].isObject {
+                return root["chart"]
+            }
+        }
+        return nil
+    }
+
+    func chartCard() async -> Playlist? {
+        guard let chart = await chartPayload(),
+              let owner = chart["uid"].idText ?? chart["owner"]["uid"].idText else { return nil }
+        return Self.parsePlaylist(chart, owner: owner)
+    }
+
+    func chartMarks() async -> [String: ChartMark] {
+        guard let chart = await chartPayload() else { return [:] }
+        var result: [String: ChartMark] = [:]
+        for (index, item) in chart["tracks"].array.enumerated() {
+            let trackObj = item["track"].isObject ? item["track"] : item
+            guard let id = trackObj["id"].idText ?? item["id"].idText else { continue }
+            let markObj = item["chart"].isObject ? item["chart"] : item["chartPosition"]
+            result[id] = Self.parseChartMark(markObj) ?? ChartMark(position: index + 1)
+        }
+        return result
+    }
+
     /// Полки главной, как у официального клиента: скелет страницы и блоки первой вкладки.
     /// Блоки грузятся одновременно, порядок сохраняется.
     func home() async throws -> HomePage {
@@ -1631,8 +1684,18 @@ final class API {
         async let trending = homePage(blocks: tabs[1]["blocks"].array)
         var page = await personal
         page.recent = (await recent)?.tracks
-        let trends = await trending
-        if !trends.blocks.isEmpty { page.trends = trends.blocks }
+        var trendBlocks = (await trending).blocks
+        let hasChart = trendBlocks.contains { block in
+            block.items.contains { item in
+                if case .playlist(let pl) = item { return pl.title.localizedCaseInsensitiveContains("чарт") }
+                return false
+            }
+        }
+        if !hasChart, let chart = await chartCard() {
+            let block = HomeBlock(id: "chart", title: chart.title.isEmpty ? "Чарт" : chart.title, items: [.playlist(chart)])
+            trendBlocks.insert(block, at: 0)
+        }
+        if !trendBlocks.isEmpty { page.trends = trendBlocks }
         return page
     }
 

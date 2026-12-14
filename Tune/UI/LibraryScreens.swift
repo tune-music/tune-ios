@@ -814,6 +814,8 @@ struct SettingsScreen: View {
     @Environment(\.navigate) private var navigate
     @State private var uncensor = Settings.uncensor
     @State private var catalog = Settings.catalog
+    @State private var externalFallback = Settings.externalFallback
+    @State private var externalMirror = Settings.externalMirror
     @State private var appearance = Settings.appearance
     @AppStorage("minimizeMiniPlayer") private var minimizeMiniPlayer = true
     @State private var crossfade = Settings.crossfade
@@ -921,6 +923,36 @@ struct SettingsScreen: View {
                     .tint(Theme.accentText)
             } footer: {
                 Text("Дополнительные треки, альбомы, исполнители и плейлисты из каталога Tune. У таких треков значок T.")
+            }
+            Section {
+                Toggle("Искать недоступные треки", isOn: $externalFallback)
+                    .tint(Theme.accentText)
+                if externalFallback {
+                    TextField("Зеркало Piped / Invidious", text: $externalMirror, prompt: Text("Например, pipedapi.kavin.rocks"))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            let trimmed = externalMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                Settings.externalMirror = ""
+                                externalMirror = ""
+                                ExternalAudio.shared.clearCache()
+                            } else if let normalized = ExternalAudio.normalizeMirror(trimmed) {
+                                Settings.externalMirror = normalized
+                                externalMirror = normalized
+                                ExternalAudio.shared.clearCache()
+                            } else {
+                                externalMirror = Settings.externalMirror
+                                session.show("Введите адрес HTTPS")
+                            }
+                        }
+                }
+            } header: {
+                Text("Другие сервисы")
+            } footer: {
+                Text("Недоступные в Яндекс Музыке треки автоматически ищутся в YouTube Music и SoundCloud по исполнителю, названию и длительности. Зеркало Piped или Invidious проверяется первым.")
             }
             Section("Оформление") {
                 Picker("Тема", selection: $appearance) {
@@ -1080,6 +1112,21 @@ struct SettingsScreen: View {
             Uncensor.shared.notifyChanged()
             if value {
                 Task { await Uncensor.shared.refreshCatalog() }
+            }
+        }
+        .onChange(of: externalFallback) { value in
+            Settings.externalFallback = value
+            if !value { ExternalAudio.shared.clearActive() }
+            Uncensor.shared.notifyChanged()
+        }
+        .onChange(of: externalMirror) { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                Settings.externalMirror = ""
+                ExternalAudio.shared.clearCache()
+            } else if let normalized = ExternalAudio.normalizeMirror(trimmed) {
+                Settings.externalMirror = normalized
+                ExternalAudio.shared.clearCache()
             }
         }
         .onChange(of: appearance) { value in
