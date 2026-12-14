@@ -594,7 +594,11 @@ final class Player: NSObject, ObservableObject {
             return (await localAudioItem(file), .uncensored)
         }
         if let file = Downloads.shared.fileURL(for: track.id) {
-            ExternalAudio.shared.clearActive(track.id)
+            if let extSrc = Downloads.shared.externalSource(for: track.id) {
+                ExternalAudio.shared.setActive(track.id, source: extSrc)
+            } else {
+                ExternalAudio.shared.clearActive(track.id)
+            }
             return (await localAudioItem(file), Downloads.shared.version(for: track.id))
         }
         if Uncensor.shared.hasAudio(track.id),
@@ -605,6 +609,12 @@ final class Player: NSObject, ObservableObject {
         if (!Uncensor.shared.hasAudio(track.id) || Connectivity.shared.offline),
            let file = TrackFiles.existing(id: track.id, in: Storage.stream) {
             ExternalAudio.shared.clearActive(track.id)
+            return (await localAudioItem(file), nil)
+        }
+        if Settings.externalFallback, !Uncensor.shared.hasAudio(track.id),
+           let file = TrackFiles.existing(id: "ext-\(track.id)", in: Storage.stream) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+            ExternalAudio.shared.restoreSource(track.id)
             return (await localAudioItem(file), nil)
         }
         guard !Connectivity.shared.offline else { throw APIError.network("") }
@@ -641,35 +651,25 @@ final class Player: NSObject, ObservableObject {
     }
 
     private func makeExternalItem(_ track: Track, viaFile: Bool) async throws -> (AVPlayerItem, TrackFiles.Version?) {
+        let cacheID = "ext-\(track.id)"
+        if let existing = TrackFiles.existing(id: cacheID, in: Storage.stream) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existing.path)
+            ExternalAudio.shared.restoreSource(track.id)
+            return (await localAudioItem(existing), nil)
+        }
         guard let hit = await ExternalAudio.shared.resolve(track) else {
             throw APIError.server("Трек не найден в других сервисах")
         }
-        if !viaFile && !sound.needsAudioMix && (hit.supportsRange || hit.isHls) {
-            let options: [String: Any]? = hit.headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": hit.headers]
-            let asset = AVURLAsset(url: hit.url, options: options)
-            let item = AVPlayerItem(asset: asset)
-            item.audioTimePitchAlgorithm = sound.pitchAlgorithm
-            return (item, nil)
-        }
+        let dest: URL
         if hit.isHls {
-            let dest = Storage.stream.appendingPathComponent("ext-\(track.id).mp3")
-            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: dest)
-            Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
-            return (await localAudioItem(dest), nil)
+            let target = Storage.stream.appendingPathComponent("\(cacheID).mp3")
+            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: target)
+            dest = target
+        } else {
+            let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
+            dest = try await TrackFiles.download(id: cacheID, from: source, to: Storage.stream)
         }
-        var req = URLRequest(url: hit.url)
-        for (k, v) in hit.headers { req.setValue(v, forHTTPHeaderField: k) }
-        let (temp, response) = try await URLSession.shared.download(for: req)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 200
-        guard (200..<300).contains(code) else {
-            try? FileManager.default.removeItem(at: temp)
-            throw APIError.server("Не удалось загрузить аудиофайл")
-        }
-        let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
-        let ext = mime.contains("mp4") || mime.contains("m4a") ? "m4a" : "mp3"
-        let dest = Storage.stream.appendingPathComponent("ext-\(track.id).\(ext)")
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.moveItem(at: temp, to: dest)
+        ExternalAudio.shared.rememberSource(track.id, source: hit.source)
         Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
         return (await localAudioItem(dest), nil)
     }
