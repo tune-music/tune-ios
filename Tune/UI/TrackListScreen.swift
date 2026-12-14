@@ -2029,20 +2029,22 @@ struct ArtistScreen: View {
         .listRowInsets(EdgeInsets(top: 20, leading: 0, bottom: 12, trailing: 0))
     }
 
-    private func heading(_ text: String, more: Route) -> some View {
+    private func heading(_ text: String, more: Route? = nil) -> some View {
         HStack {
             Text(text)
                 .font(.scaled(size: 22, weight: .bold))
                 .foregroundStyle(Theme.text)
             Spacer()
-            Button {
-                navigate(more)
-            } label: {
-                Text("Все")
-                    .font(.scaled(size: 15, weight: .medium))
-                    .foregroundStyle(Theme.dim)
+            if let more {
+                Button {
+                    navigate(more)
+                } label: {
+                    Text("Все")
+                        .font(.scaled(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.dim)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
