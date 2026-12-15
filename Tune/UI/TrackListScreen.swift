@@ -179,6 +179,7 @@ final class TrackListModel: ObservableObject {
                 if title.isEmpty { title = playlist.title }
                 if cover == nil { cover = playlist.cover }
                 let page = try await API.shared.playlist(playlist)
+                Session.shared.recordPlaylistTracks(playlist, tracks: page.tracks)
                 applyTracks(page.tracks)
                 info = page
                 if title.isEmpty { title = page.title }
@@ -860,7 +861,7 @@ struct TrackListScreen: View {
             }
             guard !prepared else { return }
             prepared = true
-            if let playlist { auto = Settings.autoPlaylists.contains(playlist.id) }
+            if let playlist { auto = Settings.isAutoDownloadPlaylist(playlist, ownUid: session.profile?.uid) }
             if kind == .downloads {
                 downloadEntries = downloads.entries
                 model.loadFilters(for: kind, sourceTracks: downloadEntries.map(\.track))
@@ -1242,9 +1243,7 @@ struct TrackListScreen: View {
 
     private func setAuto(_ playlist: Playlist, _ on: Bool) {
         auto = on
-        var list = Settings.autoPlaylists.filter { $0 != playlist.id }
-        if on { list.append(playlist.id) }
-        Settings.autoPlaylists = list
+        Settings.setAutoDownloadPlaylist(playlist, enabled: on, ownPlaylists: session.playlists, ownUid: session.profile?.uid)
         if on {
             downloads.download(all)
             session.show("Плейлист будет скачиваться сам")

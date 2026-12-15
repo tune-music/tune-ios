@@ -958,6 +958,18 @@ struct CatalogTests {
             timeZone: tz
         )
         assertCheck(tied.map(\.id) == ["100", "9000000046"], "Same-day untimed remote track must precede catalog track")
+
+        // Локальные прослушивания из Моей волны и Каталога сохраняют свой источник при слиянии.
+        let localMerged = CatalogHistoryMerge.merge(
+            remote: [("100", "2026-11-28", "Поиск")],
+            catalog: [("200", baseTs + 120), ("9000000046", baseTs + 60)],
+            limit: 10,
+            catalogSource: "Каталог Tune",
+            timeZone: tz,
+            localSources: ["200": "Моя волна", "9000000046": "Каталог Tune"]
+        )
+        assertCheck(localMerged.map(\.id) == ["200", "9000000046", "100"], "Local sources order mismatch: \(localMerged.map(\.id))")
+        assertCheck(localMerged[0].source == "Моя волна" && localMerged[1].source == "Каталог Tune" && localMerged[2].source == "Поиск", "Local sources labels mismatch")
     }
 
     private static func testAudioRevAndCacheTagDetection() {

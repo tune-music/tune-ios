@@ -40,7 +40,7 @@ final class Stats: ObservableObject {
 
     /// Запоминает прослушивание. Короткие включения не считаются: трек просто пролистали.
     func add(_ track: Track, seconds: Double, waveAccount: String? = nil) {
-        guard !Demo.on, seconds >= 20 else { return }
+        guard !Demo.on, seconds >= 5 else { return }
         tracks[track.id] = track
         plays.append(Play(id: track.id, seconds: min(seconds, max(track.duration, seconds)), date: Date(),
                           waveAccount: waveAccount.map(Storage.hash)))
@@ -67,6 +67,7 @@ final class Stats: ObservableObject {
         plays = []
         tracks = [:]
         Storage.remove("stats.json")
+        RecentHistoryStore.shared.clear()
     }
 
     struct TopTrack: Identifiable {

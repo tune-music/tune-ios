@@ -33,6 +33,56 @@ final class PlayTimeStore {
     }
 }
 
+final class RecentHistoryStore {
+    static let shared = RecentHistoryStore()
+
+    struct Entry: Codable {
+        var track: Track
+        var source: String?
+        var ts: Int64
+    }
+
+    private static let file = "recent-history.json"
+    private static let maxEntries = 200
+    private let lock = NSLock()
+    private var list: [Entry] = Storage.load(RecentHistoryStore.file, as: [Entry].self) ?? []
+
+    func record(_ track: Track, source: String?, nowSec: Int64 = Int64(Date().timeIntervalSince1970)) {
+        guard !Demo.on, !track.id.isEmpty else { return }
+        lock.lock()
+        let existingIdx = list.firstIndex { $0.track.id == track.id }
+        let existing = existingIdx.map { list[$0] }
+        if existingIdx == 0, let existing, existing.ts >= nowSec, (source == nil || existing.source == source) {
+            lock.unlock()
+            return
+        }
+        if let existingIdx { list.remove(at: existingIdx) }
+        let ts = max(nowSec, existing?.ts ?? 0)
+        list.insert(Entry(track: track, source: source ?? existing?.source, ts: ts), at: 0)
+        list.sort { $0.ts > $1.ts }
+        if list.count > Self.maxEntries {
+            list.removeLast(list.count - Self.maxEntries)
+        }
+        let snapshot = list
+        lock.unlock()
+        Task.detached(priority: .utility) { Storage.save(snapshot, RecentHistoryStore.file) }
+    }
+
+    func entries(limit: Int = RecentHistoryStore.maxEntries) -> [Entry] {
+        guard limit > 0 else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(list.prefix(limit))
+    }
+
+    func clear() {
+        lock.lock()
+        list = []
+        lock.unlock()
+        Task.detached(priority: .utility) { Storage.remove(RecentHistoryStore.file) }
+    }
+}
+
 final class AudioProfileStore {
     static let shared = AudioProfileStore()
 
