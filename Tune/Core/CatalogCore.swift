@@ -2841,7 +2841,8 @@ enum CatalogHistoryMerge {
         remoteTimes: [String: Int64] = [:],
         limit: Int,
         catalogSource: String?,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        localSources: [String: String] = [:]
     ) -> [(id: String, date: String, source: String?)] {
         guard limit > 0 else { return [] }
         let df = DateFormatter()
@@ -2939,8 +2940,8 @@ enum CatalogHistoryMerge {
         }
 
         let sortedAll = catalog.filter { !matchedInRemote.contains($0.id) }
-            .sorted { $0.ts != $1.ts ? $0.ts > $1.ts : $0.id < $1.id }
-        let effectiveCat = (limit <= 20 && !items.isEmpty) ? Array(sortedAll.prefix(max(1, limit / 2))) : sortedAll
+            .sorted { $0.ts > $1.ts }
+        let effectiveCat = (limit <= 20 && !items.isEmpty && localSources.isEmpty) ? Array(sortedAll.prefix(max(1, limit / 2))) : sortedAll
         let catEntries = effectiveCat.map { (id: $0.id, ts: $0.ts, date: formatDate($0.ts)) }
 
         var out: [(id: String, date: String, source: String?)] = []
@@ -2965,13 +2966,13 @@ enum CatalogHistoryMerge {
                 append(r.id, r.date, r.source)
                 ri += 1
             } else {
-                append(c.id, c.date, catalogSource)
+                append(c.id, c.date, localSources[c.id] ?? catalogSource)
                 ci += 1
             }
         }
         while out.count < limit && ci < catEntries.count {
             let c = catEntries[ci]
-            append(c.id, c.date, catalogSource)
+            append(c.id, c.date, localSources[c.id] ?? catalogSource)
             ci += 1
         }
         while out.count < limit && ri < items.count {

@@ -61,6 +61,12 @@ struct StreamProbeResult {
     let supportsRange: Bool
 }
 
+struct SoundCloudTranscoding {
+    let url: String
+    let isHls: Bool
+    let priority: Int
+}
+
 @MainActor
 final class ExternalAudio: ObservableObject {
     static let shared = ExternalAudio()
@@ -376,14 +382,78 @@ final class ExternalAudio: ObservableObject {
         return hit
     }
 
+    nonisolated static func resolveHttpsURL(_ raw: String, baseURL: URL) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url: URL?
+        if trimmed.hasPrefix("https://") {
+            url = URL(string: trimmed)
+        } else {
+            url = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+        }
+        guard let url, url.scheme?.lowercased() == "https" else { return nil }
+        return url
+    }
+
+    nonisolated static func parseHlsStreamURLs(_ m3u8: String, baseURL: URL) -> [URL] {
+        let lines = m3u8.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if lines.contains(where: { $0.hasPrefix("#EXT-X-KEY") && !$0.uppercased().contains("METHOD=NONE") }) {
+            return []
+        }
+        var urls: [URL] = []
+        for line in lines where line.hasPrefix("#EXT-X-MAP") {
+            let uriStr = firstMatch(#"URI="([^"]+)""#, in: line) ?? firstMatch(#"URI=([^,\s]+)"#, in: line)
+            if let uriStr, let mapURL = resolveHttpsURL(uriStr, baseURL: baseURL) {
+                urls.append(mapURL)
+            }
+            break
+        }
+        for line in lines where !line.hasPrefix("#") {
+            if let segURL = resolveHttpsURL(line, baseURL: baseURL) {
+                urls.append(segURL)
+            }
+        }
+        return urls
+    }
+
+    nonisolated static func selectSoundCloudTranscodings(_ item: JSON) -> [SoundCloudTranscoding] {
+        item["media"]["transcodings"].array.compactMap { entry in
+            if entry["snipped"].bool == true { return nil }
+            guard let url = entry["url"].string, url.hasPrefix("https://") else { return nil }
+            let proto = entry["format"]["protocol"].string ?? ""
+            let mime = (entry["format"]["mime_type"].string ?? "").lowercased()
+            let quality = (entry["quality"].string ?? "").lowercased()
+            let priority: Int
+            let isHls: Bool
+            if proto == "progressive", mime.contains("audio/mpeg") || mime.contains("audio/mp4") {
+                priority = 0
+                isHls = false
+            } else if proto == "hls", mime.hasPrefix("audio/mpeg"), !mime.contains("mpegurl") {
+                priority = 1
+                isHls = true
+            } else if proto == "hls", mime.contains("audio/mp4"), quality == "sq" {
+                priority = 2
+                isHls = true
+            } else if proto == "hls", mime.contains("audio/mp4") {
+                priority = 3
+                isHls = true
+            } else if proto == "hls", mime.contains("audio/mpegurl") {
+                priority = 4
+                isHls = true
+            } else {
+                return nil
+            }
+            return SoundCloudTranscoding(url: url, isHls: isHls, priority: priority)
+        }.sorted { $0.priority < $1.priority }
+    }
+
     func downloadHlsAudio(m3u8URL: URL, headers: [String: String], to destination: URL) async throws {
         guard let playlist = await getText(m3u8URL.absoluteString, headers: headers, maxBytes: 1024 * 1024) else {
             throw APIError.server("Не удалось загрузить поток")
         }
-        let segments = playlist.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.hasPrefix("https://") }
-            .compactMap(URL.init(string:))
+        let segments = Self.parseHlsStreamURLs(playlist, baseURL: m3u8URL)
         guard !segments.isEmpty else { throw APIError.server("Пустой аудиопоток") }
 
         let temp = Storage.stream.appendingPathComponent(".\(UUID().uuidString).part")
@@ -564,88 +634,98 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func trySoundCloud(track: Track, query: String) async -> ExternalAudioHit? {
+        if let hit = await trySoundCloudQuery(track: track, query: query) {
+            return hit
+        }
+        let stripped = Self.stripParens(track.fullTitle)
+        if !stripped.isEmpty && stripped != track.fullTitle {
+            let primaryArtist = track.artistList.first?.name ?? track.artists
+            let fallbackQuery = "\(primaryArtist) \(stripped)".trimmingCharacters(in: .whitespacesAndNewlines)
+            if !fallbackQuery.isEmpty && fallbackQuery != query {
+                return await trySoundCloudQuery(track: track, query: fallbackQuery)
+            }
+        }
+        return nil
+    }
+
+    private func trySoundCloudQuery(track: Track, query: String) async -> ExternalAudioHit? {
         guard var clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
         let headers = ["User-Agent": Self.webUA]
         var (status, search) = await getJSONWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=10",
+            "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
             headers: headers
         )
         if status == 401 || status == 403 {
             guard let refreshed = await soundCloudClientId(forceRefresh: true) else { return nil }
             clientId = refreshed
             (_, search) = await getJSONWithStatus(
-                "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=10",
+                "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
                 headers: headers
             )
         }
         guard let collection = search?["collection"].array, !collection.isEmpty else { return nil }
-        let scored = collection.compactMap { item -> (ExternalAudioCandidate, Int)? in
+        let scored = collection.compactMap { item -> (candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?, score: Int)? in
             if item["policy"].string == "SNIP" { return nil }
             guard let id = item["id"].idText, let title = item["title"].string else { return nil }
             let artist = item["user"]["username"].string ?? ""
             let durationMs = max(0, item["duration"].int ?? 0)
             if track.durationMs > 60_000 && durationMs > 0 && durationMs < 40_000 { return nil }
-            let transcodings = item["media"]["transcodings"].array
-            let progressive = transcodings.first(where: {
-                $0["format"]["protocol"].string == "progressive" && ($0["url"].string?.hasPrefix("https://") ?? false)
-            })
-            let hls = transcodings.first(where: {
-                $0["format"]["protocol"].string == "hls" &&
-                    ($0["format"]["mime_type"].string?.contains("audio/mpeg") ?? false) &&
-                    ($0["url"].string?.hasPrefix("https://") ?? false)
-            })
-            guard let chosen = progressive ?? hls, let transcodingURL = chosen["url"].string else { return nil }
-            let isHls = chosen["format"]["protocol"].string == "hls"
+            let transcodings = Self.selectSoundCloudTranscodings(item)
+            guard let first = transcodings.first else { return nil }
             let candidate = ExternalAudioCandidate(id: id, title: title, artist: artist, durationMs: durationMs,
-                                                   source: .soundCloud, streamURL: transcodingURL, isHls: isHls)
+                                                   source: .soundCloud, streamURL: first.url, isHls: first.isHls)
             let score = Self.scoreCandidate(track: track, candidate: candidate)
-            return score >= 0 ? (candidate, score) : nil
+            return score >= 0 ? (candidate, transcodings, item["track_authorization"].string, score) : nil
         }
-        .sorted { $0.1 > $1.1 }
-        .map(\.0)
+        .sorted { $0.score > $1.score }
 
-        for candidate in scored.prefix(2) {
-            guard let transcodingURL = candidate.streamURL else { continue }
-            let sep = transcodingURL.contains("?") ? "&" : "?"
-            guard let resolved = await getJSON("\(transcodingURL)\(sep)client_id=\(clientId)", headers: headers),
-                  let streamStr = resolved["url"].string,
-                  streamStr.hasPrefix("https://"),
-                  let streamURL = URL(string: streamStr) else { continue }
-
-            if candidate.isHls {
-                guard let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024),
-                      let firstSegStr = m3u8.split(whereSeparator: \.isNewline)
-                        .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-                        .first(where: { $0.hasPrefix("https://") }),
-                      let firstSegURL = URL(string: firstSegStr) else { continue }
-                let probe = await probeStream(firstSegURL, headers: headers)
-                if probe.ok {
-                    return ExternalAudioHit(
-                        source: .soundCloud,
-                        url: streamURL,
-                        headers: headers,
-                        title: candidate.title,
-                        artist: candidate.artist,
-                        durationMs: candidate.durationMs,
-                        isHls: true,
-                        supportsRange: true,
-                        fetchedAt: Date()
-                    )
-                }
+        for entry in scored.prefix(3) {
+            let candidate = entry.candidate
+            let authSuffix: String
+            if let auth = entry.trackAuth, !auth.isEmpty {
+                authSuffix = "&track_authorization=\(encode(auth))"
             } else {
-                let probe = await probeStream(streamURL, headers: headers)
-                if probe.ok {
-                    return ExternalAudioHit(
-                        source: .soundCloud,
-                        url: streamURL,
-                        headers: headers,
-                        title: candidate.title,
-                        artist: candidate.artist,
-                        durationMs: candidate.durationMs,
-                        isHls: false,
-                        supportsRange: probe.supportsRange,
-                        fetchedAt: Date()
-                    )
+                authSuffix = ""
+            }
+            for transcoding in entry.transcodings {
+                let sep = transcoding.url.contains("?") ? "&" : "?"
+                guard let resolved = await getJSON("\(transcoding.url)\(sep)client_id=\(clientId)\(authSuffix)", headers: headers),
+                      let streamStr = resolved["url"].string,
+                      streamStr.hasPrefix("https://"),
+                      let streamURL = URL(string: streamStr) else { continue }
+
+                if transcoding.isHls {
+                    guard let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024),
+                          let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).first else { continue }
+                    let probe = await probeStream(probeURL, headers: headers)
+                    if probe.ok {
+                        return ExternalAudioHit(
+                            source: .soundCloud,
+                            url: streamURL,
+                            headers: headers,
+                            title: candidate.title,
+                            artist: candidate.artist,
+                            durationMs: candidate.durationMs,
+                            isHls: true,
+                            supportsRange: true,
+                            fetchedAt: Date()
+                        )
+                    }
+                } else {
+                    let probe = await probeStream(streamURL, headers: headers)
+                    if probe.ok {
+                        return ExternalAudioHit(
+                            source: .soundCloud,
+                            url: streamURL,
+                            headers: headers,
+                            title: candidate.title,
+                            artist: candidate.artist,
+                            durationMs: candidate.durationMs,
+                            isHls: false,
+                            supportsRange: probe.supportsRange,
+                            fetchedAt: Date()
+                        )
+                    }
                 }
             }
         }
@@ -833,18 +913,19 @@ final class ExternalAudio: ObservableObject {
         }
         guard let html = await getText("https://soundcloud.com", headers: ["User-Agent": Self.webUA]) else { return nil }
         guard let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#),
-              let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#) else {
+              let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#),
+              let queryIdRegex = try? NSRegularExpression(pattern: #"client_id=([a-zA-Z0-9]{32})"#) else {
             return nil
         }
         let range = NSRange(html.startIndex..<html.endIndex, in: html)
         let scriptURLs = scriptRegex.matches(in: html, range: range).compactMap {
             Range($0.range, in: html).map { String(html[$0]) }
         }.reversed()
-        for scriptURL in scriptURLs.prefix(8) {
-            guard let js = await getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 2 * 1024 * 1024) else { continue }
+        for scriptURL in scriptURLs.prefix(12) {
+            guard let js = await getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 8 * 1024 * 1024) else { continue }
             let jsRange = NSRange(js.startIndex..<js.endIndex, in: js)
-            if let match = idRegex.firstMatch(in: js, range: jsRange),
-               let idRange = Range(match.range(at: 1), in: js) {
+            let match = idRegex.firstMatch(in: js, range: jsRange) ?? queryIdRegex.firstMatch(in: js, range: jsRange)
+            if let match, let idRange = Range(match.range(at: 1), in: js) {
                 let found = String(js[idRange])
                 defaults.set(found, forKey: "scClientId")
                 defaults.set(Date().timeIntervalSince1970, forKey: "scClientIdAt")

@@ -192,6 +192,79 @@ enum Settings {
         set { defaults.set(newValue, forKey: "autoPlaylists") }
     }
 
+    /// Автоматически скачивать треки, добавленные в свои плейлисты.
+    static var autoOwnPlaylists: Bool {
+        get { defaults.bool(forKey: "autoOwnPlaylists") }
+        set { defaults.set(newValue, forKey: "autoOwnPlaylists") }
+    }
+
+    /// Свои плейлисты, исключённые из автоскачивания, когда включено `autoOwnPlaylists`.
+    static var autoPlaylistsExcluded: [String] {
+        get { defaults.stringArray(forKey: "autoPlaylistsExcluded") ?? [] }
+        set { defaults.set(newValue, forKey: "autoPlaylistsExcluded") }
+    }
+
+    static func isAutoDownloadPlaylist(_ playlist: Playlist, ownUid: String?) -> Bool {
+        let isOwn = ownUid != nil && playlist.owner == ownUid
+        if isOwn && autoOwnPlaylists {
+            return !autoPlaylistsExcluded.contains(playlist.id)
+        }
+        return autoPlaylists.contains(playlist.id)
+    }
+
+    static func setAutoDownloadPlaylist(_ playlist: Playlist, enabled: Bool, ownPlaylists: [Playlist], ownUid: String?) {
+        let isOwn = ownUid != nil && playlist.owner == ownUid
+        if isOwn && autoOwnPlaylists {
+            var excluded = Set(autoPlaylistsExcluded)
+            if enabled {
+                excluded.remove(playlist.id)
+            } else {
+                excluded.insert(playlist.id)
+            }
+            let ownIDs = Set(ownPlaylists.map(\.id))
+            if !ownIDs.isEmpty && ownIDs.isSubset(of: excluded) {
+                autoOwnPlaylists = false
+                autoPlaylistsExcluded = []
+                autoPlaylists = autoPlaylists.filter { !ownIDs.contains($0) }
+            } else {
+                autoPlaylistsExcluded = Array(excluded)
+            }
+            return
+        }
+        var list = autoPlaylists.filter { $0 != playlist.id }
+        if enabled { list.append(playlist.id) }
+        autoPlaylists = list
+    }
+
+    static func setAutoOwnPlaylists(_ enabled: Bool, ownPlaylists: [Playlist]) {
+        if enabled {
+            autoOwnPlaylists = true
+            autoPlaylistsExcluded = []
+        } else {
+            let ownIDs = Set(ownPlaylists.map(\.id))
+            autoOwnPlaylists = false
+            autoPlaylistsExcluded = []
+            autoPlaylists = autoPlaylists.filter { !ownIDs.contains($0) }
+        }
+    }
+
+    static func anyOwnAutoDownload(ownPlaylists: [Playlist], ownUid: String?) -> Bool {
+        if autoOwnPlaylists {
+            if ownPlaylists.isEmpty { return true }
+            let excluded = Set(autoPlaylistsExcluded)
+            return ownPlaylists.contains { !excluded.contains($0.id) }
+        }
+        return ownPlaylists.contains { autoPlaylists.contains($0.id) }
+    }
+
+    static func ownAutoDownloadSummary(ownPlaylists: [Playlist], ownUid: String?) -> String {
+        guard !ownPlaylists.isEmpty else { return autoOwnPlaylists ? "Все" : "Выкл" }
+        let enabledCount = ownPlaylists.filter { isAutoDownloadPlaylist($0, ownUid: ownUid) }.count
+        if enabledCount == 0 { return "Выкл" }
+        if enabledCount == ownPlaylists.count { return "Все" }
+        return "\(enabledCount) из \(ownPlaylists.count)"
+    }
+
     /// Скачивать всё, что попало в «Мне нравится».
     static var autoLikes: Bool {
         get { defaults.bool(forKey: "autoLikes") }

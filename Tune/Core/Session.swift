@@ -27,6 +27,7 @@ final class Session: ObservableObject {
     static let catalogLibrarySynced = Notification.Name("tune.catalogLibrarySynced")
     static let uploadedTrackEdited = Notification.Name("tune.uploadedTrackEdited")
     @Published private(set) var playlists: [Playlist] = []
+    @Published private(set) var playlistTrackIds: [String: Set<String>] = [:]
     @Published private(set) var likedPlaylists: [Playlist] = []
     @Published private(set) var likedAlbums: Set<String> = []
     @Published private(set) var likedArtists: Set<String> = []
@@ -355,6 +356,7 @@ final class Session: ObservableObject {
         pendingLikes.removeAll()
         likesRevision += 1
         playlists = []
+        playlistTrackIds.removeAll()
         likedPlaylists = []
         likedAlbums = []
         likedArtists = []
@@ -823,6 +825,10 @@ final class Session: ObservableObject {
                 playlists[index].count += yandexCount + max(0, nextLocal - prevLocal)
                 appliedCatalogPlaylistCounts[playlist.id] = nextLocal
             }
+            if playlistTrackIds[playlist.id] != nil {
+                playlistTrackIds[playlist.id, default: []].formUnion(tracks.map(\.id))
+            }
+            Downloads.shared.autoPlaylist(playlist, tracks)
             if announce {
                 show(tracks.count == 1 ? "Добавлено в «\(playlist.title)»" : "В «\(playlist.title)» добавлено: \(plural(tracks.count, "трек", "трека", "треков"))")
             }
@@ -860,11 +866,38 @@ final class Session: ObservableObject {
                 }
                 appliedCatalogPlaylistCounts[playlist.id] = nextLocal
             }
+            if playlistTrackIds[playlist.id] != nil {
+                playlistTrackIds[playlist.id]?.remove(track.id)
+            }
             save()
             return true
         } catch {
             fail("Не удалось убрать трек из плейлиста")
             return false
+        }
+    }
+
+    func recordPlaylistTracks(_ playlist: Playlist, tracks: [Track]) {
+        guard playlist.owner == profile?.uid else { return }
+        playlistTrackIds[playlist.id] = Set(tracks.map(\.id))
+    }
+
+    func refreshPlaylistMembership() async {
+        guard let uid = profile?.uid, !offline else { return }
+        let own = playlists.filter { $0.owner == uid }
+        guard !own.isEmpty else { return }
+        if Settings.catalog {
+            for pl in own {
+                let localIds = CatalogLibraryStore.shared.playlistTracks(owner: uid, kind: pl.kind)
+                if !localIds.isEmpty {
+                    playlistTrackIds[pl.id, default: []].formUnion(localIds)
+                }
+            }
+        }
+        let loaded = await API.shared.playlistTrackIds(uid: uid, kinds: own.map(\.kind))
+        guard profile?.uid == uid else { return }
+        for (key, ids) in loaded {
+            playlistTrackIds[key] = ids
         }
     }
 

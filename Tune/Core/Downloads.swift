@@ -211,16 +211,20 @@ final class Downloads: ObservableObject {
 
     /// Плейлист помечен «скачивать автоматически»: всё новое в нём скачивается само.
     func autoPlaylist(_ playlist: Playlist, _ tracks: [Track]) {
-        guard !Demo.on, Settings.autoPlaylists.contains(playlist.id) else { return }
+        guard !Demo.on, Settings.isAutoDownloadPlaylist(playlist, ownUid: Session.shared.profile?.uid) else { return }
         download(tracks)
     }
 
     /// После запуска: проверяет помеченные плейлисты и докачивает то, чего ещё нет.
     func syncPlaylists() async {
-        let wanted = Set(Settings.autoPlaylists)
-        guard !Demo.on, !wanted.isEmpty else { return }
+        guard !Demo.on else { return }
         let session = Session.shared
-        for playlist in session.playlists + session.likedPlaylists where wanted.contains(playlist.id) {
+        let ownUid = session.profile?.uid
+        let targets = (session.playlists + session.likedPlaylists).filter {
+            Settings.isAutoDownloadPlaylist($0, ownUid: ownUid)
+        }
+        guard !targets.isEmpty else { return }
+        for playlist in targets {
             if let tracks = try? await API.shared.playlistTracks(playlist) { download(tracks) }
         }
     }

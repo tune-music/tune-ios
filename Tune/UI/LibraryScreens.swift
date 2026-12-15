@@ -552,9 +552,29 @@ struct PlaylistPicker: View {
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 ForEach(session.playlists) { playlist in
+                    let alreadyAdded = isContained(in: playlist)
                     Button {
-                        Task { await session.add(tracks, to: playlist) }
-                        dismiss()
+                        if tracks.count == 1 && alreadyAdded {
+                            let target = tracks[0]
+                            Task {
+                                if await session.remove(target, from: playlist) {
+                                    session.show("Убрано из «\(playlist.title)»")
+                                }
+                            }
+                            dismiss()
+                        } else if tracks.count > 1 {
+                            let existing = memberIDs(for: playlist)
+                            let missing = tracks.filter { !existing.contains($0.id) }
+                            if missing.isEmpty {
+                                session.show("Уже в «\(playlist.title)»")
+                            } else {
+                                Task { await session.add(missing, to: playlist) }
+                            }
+                            dismiss()
+                        } else {
+                            Task { await session.add(tracks, to: playlist) }
+                            dismiss()
+                        }
                     } label: {
                         HStack(spacing: 12) {
                             CoverView(uri: playlist.cover, size: 50, corner: 10)
@@ -567,7 +587,12 @@ struct PlaylistPicker: View {
                                     .font(.scaled(size: 14))
                                     .foregroundStyle(Theme.dim)
                             }
-                            Spacer(minLength: 0)
+                            Spacer(minLength: 8)
+                            if alreadyAdded {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(Theme.accentText)
+                            }
                         }
                         .contentShape(Rectangle())
                     }
@@ -585,6 +610,9 @@ struct PlaylistPicker: View {
                     Button("Отмена") { dismiss() }
                 }
             }
+            .task {
+                await session.refreshPlaylistMembership()
+            }
             .alert("Новый плейлист", isPresented: $creating) {
                 TextField("Название", text: $name)
                 Button("Создать") {
@@ -601,6 +629,19 @@ struct PlaylistPicker: View {
         }
         .tint(Theme.text)
         .presentationDetents([.medium, .large])
+    }
+
+    private func memberIDs(for playlist: Playlist) -> Set<String> {
+        var ids = session.playlistTrackIds[playlist.id] ?? []
+        if Settings.catalog {
+            ids.formUnion(CatalogLibraryStore.shared.playlistTracks(owner: playlist.owner, kind: playlist.kind))
+        }
+        return ids
+    }
+
+    private func isContained(in playlist: Playlist) -> Bool {
+        let ids = memberIDs(for: playlist)
+        return !tracks.isEmpty && tracks.allSatisfy { ids.contains($0.id) }
     }
 }
 
@@ -835,6 +876,8 @@ struct SettingsScreen: View {
     @State private var downloadQuality = Settings.downloadQuality
     @State private var wifiOnly = Settings.wifiOnly
     @State private var autoLikes = Settings.autoLikes
+    @State private var autoPlaylistsVersion = 0
+    @State private var pickingAutoPlaylists = false
     @State private var offlineMode = Settings.offlineMode
     @State private var cacheBytes: Int64 = 0
     @State private var confirmLogout = false
@@ -1021,11 +1064,41 @@ struct SettingsScreen: View {
             Section {
                 Toggle("Только по Wi-Fi", isOn: $wifiOnly)
                 Toggle("Скачивать «Мне нравится»", isOn: $autoLikes)
+                Toggle("Скачивать свои плейлисты", isOn: Binding(
+                    get: {
+                        _ = autoPlaylistsVersion
+                        return Settings.anyOwnAutoDownload(ownPlaylists: session.playlists, ownUid: session.profile?.uid)
+                    },
+                    set: { enabled in
+                        Settings.setAutoOwnPlaylists(enabled, ownPlaylists: session.playlists)
+                        autoPlaylistsVersion += 1
+                        if enabled {
+                            Task { await downloads.syncPlaylists() }
+                        }
+                    }
+                ))
+                Button {
+                    pickingAutoPlaylists = true
+                } label: {
+                    HStack {
+                        Text("Плейлисты для автоскачивания")
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        Text({
+                            _ = autoPlaylistsVersion
+                            return Settings.ownAutoDownloadSummary(ownPlaylists: session.playlists, ownUid: session.profile?.uid)
+                        }())
+                            .foregroundStyle(Theme.dim)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
                 Toggle("Офлайн-режим", isOn: $offlineMode)
             } header: {
                 Text("Загрузки")
             } footer: {
-                Text("С включённым «Только по Wi-Fi» загрузки в сотовой сети ждут в очереди. Лайкнутые треки скачиваются сами: новые — сразу, остальные — когда откроете «Мне нравится». В офлайн-режиме в списках сразу показано только скачанное. Отдельный плейлист можно скачивать автоматически — в его меню.")
+                Text("С включённым «Только по Wi-Fi» загрузки в сотовой сети ждут в очереди. Треки, добавленные в «Мне нравится» и выбранные свои плейлисты, скачиваются автоматически. В офлайн-режиме в списках сразу показано только скачанное.")
             }
             .tint(Theme.accentText)
             Section {
@@ -1168,6 +1241,11 @@ struct SettingsScreen: View {
             Button("Отмена", role: .cancel) {}
             Button("Удалить", role: .destructive) { downloads.removeAll() }
         }
+        .sheet(isPresented: $pickingAutoPlaylists) {
+            AutoDownloadPlaylistsSheet {
+                autoPlaylistsVersion += 1
+            }
+        }
     }
 
     /// Переключатель с пояснением под названием, как в настройках Tune Native.
@@ -1203,6 +1281,83 @@ struct SettingsScreen: View {
         Text("Высокое").tag("lossless")
         Text("Обычное").tag("nq")
         Text("Экономное").tag("lq")
+    }
+}
+
+private struct AutoDownloadPlaylistsSheet: View {
+    @EnvironmentObject private var session: Session
+    @EnvironmentObject private var downloads: Downloads
+    @Environment(\.dismiss) private var dismiss
+    @State private var version = 0
+    let onChanged: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if session.playlists.isEmpty {
+                    Placeholder(icon: "music.note.list", title: "Нет своих плейлистов", text: "Создайте плейлист, чтобы включить его автоскачивание.")
+                } else {
+                    ForEach(session.playlists) { playlist in
+                        let enabled = {
+                            _ = version
+                            return Settings.isAutoDownloadPlaylist(playlist, ownUid: session.profile?.uid)
+                        }()
+                        Button {
+                            let next = !enabled
+                            Settings.setAutoDownloadPlaylist(
+                                playlist,
+                                enabled: next,
+                                ownPlaylists: session.playlists,
+                                ownUid: session.profile?.uid
+                            )
+                            version += 1
+                            onChanged()
+                            if next {
+                                Task {
+                                    if let tracks = try? await API.shared.playlistTracks(playlist) {
+                                        downloads.download(tracks)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                CoverView(uri: playlist.cover, size: 50, corner: 10)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(playlist.title)
+                                        .font(.scaled(size: 16, weight: .medium))
+                                        .foregroundStyle(Theme.text)
+                                        .lineLimit(1)
+                                    Text(plural(playlist.count, "трек", "трека", "треков"))
+                                        .font(.scaled(size: 14))
+                                        .foregroundStyle(Theme.dim)
+                                }
+                                Spacer(minLength: 8)
+                                if enabled {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(Theme.accentText)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .navigationTitle("Плейлисты для автоскачивания")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+        .tint(Theme.text)
+        .presentationDetents([.medium, .large])
     }
 }
 

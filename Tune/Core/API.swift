@@ -450,6 +450,42 @@ final class API {
         }
     }
 
+    func playlistTrackIds(uid: String, kinds: [String]) async -> [String: Set<String>] {
+        let cleanKinds = Array(Set(kinds.filter { !$0.isEmpty && !TuneCatalogID.isSyntheticPlaylist($0, owner: uid) }))
+        var out: [String: Set<String>] = [:]
+        func extractIds(_ obj: JSON) -> Set<String> {
+            var ids = Set<String>()
+            for entry in obj["tracks"].array {
+                let id = entry["track"]["id"].idText ?? entry["id"].idText ?? entry["trackId"].idText
+                if let id, !id.isEmpty { ids.insert(id) }
+            }
+            return ids
+        }
+        for chunk in cleanKinds.chunked(30) {
+            if let response = try? await post("users/\(uid)/playlists", form: "kinds=" + chunk.map(Self.encode).joined(separator: "%2C")) {
+                for item in result(response).array {
+                    let obj = item["playlist"].isObject ? item["playlist"] : item
+                    guard let kind = obj["kind"].idText ?? obj["id"].idText, obj["tracks"].exists else { continue }
+                    out["\(uid):\(kind)"] = extractIds(obj)
+                }
+            }
+            for kind in chunk where out["\(uid):\(kind)"] == nil {
+                if let single = try? await get("users/\(uid)/playlists/\(kind)") {
+                    out["\(uid):\(kind)"] = extractIds(result(single))
+                }
+            }
+        }
+        if Settings.catalog {
+            for kind in cleanKinds {
+                let localIds = CatalogLibraryStore.shared.playlistTracks(owner: uid, kind: kind)
+                if !localIds.isEmpty {
+                    out["\(uid):\(kind)", default: []].formUnion(localIds)
+                }
+            }
+        }
+        return out
+    }
+
     func playlistTracks(_ playlist: Playlist) async throws -> [Track] {
         try await self.playlist(playlist).tracks
     }
@@ -1502,16 +1538,25 @@ final class API {
             return (list, days, list.first.map { [$0.id: "Моя волна"] } ?? [:])
         }
         var remoteRows: [(id: String, date: String, source: String?)] = []
-        let value = result(try await get("music-history", [("fullModelsCount", includeSources ? "\(limit)" : "0")]))
-        for tab in value["historyTabs"].array {
-            let date = String((tab["date"].string ?? "").prefix(10))
-            for item in tab["items"].array {
-                let source = Self.historySource(item["context"])
-                for track in item["tracks"].array {
-                    if let id = track["data"]["itemId"]["trackId"].idText {
-                        remoteRows.append((id: id, date: date, source: source))
+        let localEntries = RecentHistoryStore.shared.entries(limit: limit)
+        let catalogEntries = CatalogLibraryStore.shared.historyEntries
+        do {
+            let value = result(try await get("music-history", [("fullModelsCount", includeSources ? "\(limit)" : "0")]))
+            for tab in value["historyTabs"].array {
+                let date = String((tab["date"].string ?? "").prefix(10))
+                for item in tab["items"].array {
+                    let source = Self.historySource(item["context"])
+                    for track in item["tracks"].array {
+                        if let id = track["data"]["itemId"]["trackId"].idText {
+                            remoteRows.append((id: id, date: date, source: source))
+                        }
                     }
                 }
+            }
+        } catch {
+            try Task.checkCancellation()
+            if localEntries.isEmpty && catalogEntries.isEmpty {
+                throw error
             }
         }
         let localTimes = PlayTimeStore.shared.snapshot()
@@ -1542,6 +1587,29 @@ final class API {
                 nonSynthLocal[id] = max(nonSynthLocal[id] ?? 0, ts)
             }
         }
+        var mergedTimes: [String: Int64] = [:]
+        var localSources: [String: String] = [:]
+        var localTracksById: [String: Track] = [:]
+        for entry in localEntries {
+            let id = entry.track.id
+            if localTracksById[id] == nil { localTracksById[id] = entry.track }
+            if let prev = mergedTimes[id] {
+                if entry.ts > prev { mergedTimes[id] = entry.ts }
+            } else {
+                mergedTimes[id] = entry.ts
+            }
+            if let prev = remoteTimes[id] {
+                if entry.ts > prev { remoteTimes[id] = entry.ts }
+            } else {
+                remoteTimes[id] = entry.ts
+            }
+            if !TuneCatalogID.isSyntheticTrack(id) {
+                nonSynthLocal[id] = max(nonSynthLocal[id] ?? 0, entry.ts)
+            }
+            if includeSources, let src = entry.source, !src.isEmpty, localSources[id] == nil {
+                localSources[id] = src
+            }
+        }
         if !nonSynthLocal.isEmpty {
             CatalogLibraryStore.shared.seedRemotePlayTimes(nonSynthLocal)
         }
@@ -1555,17 +1623,36 @@ final class API {
                 remoteTimes[id] = ts
             }
         }
-        let catalogEntries = CatalogLibraryStore.shared.historyEntries
+        for (id, ts) in catalogEntries {
+            if let prev = mergedTimes[id] {
+                if ts > prev { mergedTimes[id] = ts }
+            } else {
+                mergedTimes[id] = ts
+            }
+            if includeSources, localSources[id] == nil {
+                localSources[id] = "Каталог Tune"
+            }
+        }
+        let combinedCatalog = mergedTimes.sorted { $0.value > $1.value }.map { (id: $0.key, ts: $0.value) }
         let merged = Self.mergeCatalogHistory(
             remote: remoteRows,
-            catalog: catalogEntries,
+            catalog: combinedCatalog,
             limit: limit,
             catalogSource: includeSources ? "Каталог Tune" : nil,
-            remoteTimes: remoteTimes)
-        var out: [Track] = []
+            remoteTimes: remoteTimes,
+            localSources: localSources)
+        var resolvedById: [String: Track] = [:]
         for chunk in merged.ids.chunked(150) {
-            out += try await tracks(ids: chunk)
+            do {
+                for track in try await tracks(ids: chunk) where resolvedById[track.id] == nil {
+                    resolvedById[track.id] = track
+                }
+            } catch {
+                try Task.checkCancellation()
+                if localTracksById.isEmpty { throw error }
+            }
         }
+        let out = merged.ids.compactMap { id in resolvedById[id] ?? localTracksById[id] }
         var days: [String: String] = [:]
         var last = ""
         for track in out {
@@ -1582,7 +1669,8 @@ final class API {
         limit: Int,
         catalogSource: String?,
         timeZone: TimeZone = .current,
-        remoteTimes: [String: Int64] = [:]
+        remoteTimes: [String: Int64] = [:],
+        localSources: [String: String] = [:]
     ) -> (ids: [String], days: [String: String], sources: [String: String]) {
         let rows = CatalogHistoryMerge.merge(
             remote: remote,
@@ -1590,7 +1678,8 @@ final class API {
             remoteTimes: remoteTimes,
             limit: limit,
             catalogSource: catalogSource,
-            timeZone: timeZone
+            timeZone: timeZone,
+            localSources: localSources
         )
         var ids: [String] = []
         var days: [String: String] = [:]

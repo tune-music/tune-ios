@@ -202,6 +202,7 @@ final class Player: NSObject, ObservableObject {
     private var seeks = 0
     private var failures = 0
     private var listen: Listen?
+    private var recordedListenId: String?
     private var artwork: (id: String, art: MPMediaItemArtwork)?
     private var interrupted = false
     private var lastSave = Date.distantPast
@@ -662,8 +663,13 @@ final class Player: NSObject, ObservableObject {
         }
         let dest: URL
         if hit.isHls {
-            let target = Storage.stream.appendingPathComponent("\(cacheID).mp3")
-            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: target)
+            let temp = Storage.stream.appendingPathComponent(".\(UUID().uuidString).part")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
+            let ext = TrackFiles.format(of: temp) ?? "m4a"
+            TrackFiles.remove(id: cacheID, in: Storage.stream)
+            let target = Storage.stream.appendingPathComponent("\(cacheID).\(ext)")
+            try FileManager.default.moveItem(at: temp, to: target)
             dest = target
         } else {
             let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
@@ -784,22 +790,18 @@ final class Player: NSObject, ObservableObject {
         if let resume, resume > 1 {
             av.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
+        let started = Listen(track: track, context: context, session: wave)
+        listen = started
         if isPlaying {
             activate()
             av.play()
-            PlayTimeStore.shared.record(track.id)
-            if !TuneCatalogID.isSyntheticTrack(track.id) {
-                CatalogLibraryStore.shared.recordRemotePlayTime(track.id)
-            }
-            recordCatalogHistory(track)
+            recordPlayStart(track, listenId: started.id)
         }
         audioEffects.setCurrentTrack(track.id, needsProfile: AudioProfileStore.shared.get(track.id) == nil)
         if #available(iOS 18.0, *), resolvedIsrc?.trackId != track.id, isrcTask == nil {
             loadIsrc(for: track)
         }
         if sound.needsAudioMix { prepareEffectsForStream() }
-        let started = Listen(track: track, context: context, session: wave)
-        listen = started
         let report = started.report(position: 0, first: true)
         let session = wave
         Task.detached(priority: .utility) {
@@ -1262,6 +1264,9 @@ final class Player: NSObject, ObservableObject {
         isPlaying = true
         activate()
         av.play()
+        if let track = current {
+            recordPlayStart(track, listenId: listen?.id)
+        }
         if #available(iOS 18.0, *) {
             refreshAppleMusicHapticsState()
             if let track = current, resolvedIsrc?.trackId != track.id {
@@ -1509,6 +1514,32 @@ final class Player: NSObject, ObservableObject {
 
     // MARK: - Конец трека и волна
 
+    private func historySourceLabel(for track: Track, context: PlayContext) -> String? {
+        if context.kind == "radio" {
+            return context.name.isEmpty ? "Моя волна" : context.name
+        }
+        if Settings.catalog && (TuneCatalogID.isSyntheticTrack(track.id) || Uncensor.shared.isCatalogTrack(track.id) || track.isCatalog) {
+            return "Каталог Tune"
+        }
+        if Uncensor.shared.localAudio(track.id) != nil {
+            return (!context.name.isEmpty && context.name != "История") ? context.name : "Локальный трек"
+        }
+        return (!context.name.isEmpty && context.name != "История") ? context.name : nil
+    }
+
+    private func recordPlayStart(_ track: Track, listenId: String? = nil) {
+        if let listenId {
+            if recordedListenId == listenId { return }
+            recordedListenId = listenId
+        }
+        PlayTimeStore.shared.record(track.id)
+        if !TuneCatalogID.isSyntheticTrack(track.id) {
+            CatalogLibraryStore.shared.recordRemotePlayTime(track.id)
+        }
+        recordCatalogHistory(track)
+        RecentHistoryStore.shared.record(track, source: historySourceLabel(for: track, context: context))
+    }
+
     private func recordCatalogHistory(_ track: Track) {
         guard !Demo.on, Settings.catalog,
               TuneCatalogID.isSyntheticTrack(track.id) || Uncensor.shared.isCatalogTrack(track.id) || track.isCatalog else {
@@ -1553,7 +1584,9 @@ final class Player: NSObject, ObservableObject {
             pendingFade = nil
             av.seek(to: .zero)
             av.play()
-            listen = Listen(track: track, context: context, session: wave)
+            let repeated = Listen(track: track, context: context, session: wave)
+            listen = repeated
+            recordPlayStart(track, listenId: repeated.id)
             return
         }
         advance(auto: true)
