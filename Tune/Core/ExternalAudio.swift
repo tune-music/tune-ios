@@ -599,6 +599,7 @@ final class ExternalAudio: ObservableObject {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw error }
                 failed.insert(hit.source)
+                pinnedHits.removeValue(forKey: track.id)
                 positiveCache.removeValue(forKey: track.id)
                 clearActive(track.id)
                 lastError = error
@@ -1185,20 +1186,35 @@ final class ExternalAudio: ObservableObject {
 
     private func exchangeVkWebToken(cookie: String) async -> VkSessionRecord? {
         let clean = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let url = URL(string: "https://login.vk.ru/?act=web_token") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.httpBody = "version=1&app_id=\(Self.vkAppID)".data(using: .utf8)
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue(clean, forHTTPHeaderField: "Cookie")
-        for (k, v) in Self.vkHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, response) = try? await session.data(for: req),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else { return nil }
-        let json = JSON.parse(data)
-        let dataObj = json["data"]
-        guard let token = dataObj["access_token"].string, !token.isEmpty else { return nil }
-        let expiresSec = dataObj["expires"].double ?? 0
+        guard !clean.isEmpty else { return nil }
+        let endpoints = [
+            ("https://login.vk.ru/?act=web_token", "https://vk.ru", "https://vk.ru/"),
+            ("https://login.vk.com/?act=web_token", "https://vk.com", "https://vk.com/"),
+        ]
+        var token: String?
+        var expiresSec: TimeInterval = 0
+        for (endpoint, origin, referer) in endpoints {
+            guard let url = URL(string: endpoint) else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.httpBody = "version=1&app_id=\(Self.vkAppID)".data(using: .utf8)
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue(clean, forHTTPHeaderField: "Cookie")
+            req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(origin, forHTTPHeaderField: "Origin")
+            req.setValue(referer, forHTTPHeaderField: "Referer")
+            guard let (data, response) = try? await session.data(for: req),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else { continue }
+            let json = JSON.parse(data)
+            let dataObj = json["data"]
+            if let parsedToken = dataObj["access_token"].string, !parsedToken.isEmpty {
+                token = parsedToken
+                expiresSec = dataObj["expires"].double ?? 0
+                break
+            }
+        }
+        guard let token else { return nil }
         var userName = ""
         if let userJSON = await callVkMethod("users.get", token: token, params: [:]),
            let user = userJSON["response"].array.first {
