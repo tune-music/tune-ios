@@ -1083,7 +1083,9 @@ final class Player: NSObject, ObservableObject {
             currentDuration: currentDuration,
             nextDuration: nextDuration,
             setting: Settings.crossfade,
-            mix: mixWave
+            mix: mixWave,
+            ignoreCurrentFade: ExternalAudio.shared.activeSources[track.id] != nil || Uncensor.shared.localAudio(track.id) != nil,
+            ignoreNextFade: ExternalAudio.shared.activeSources[next.id] != nil || Uncensor.shared.localAudio(next.id) != nil
         )
     }
 
@@ -1843,6 +1845,12 @@ final class Player: NSObject, ObservableObject {
         progress.position = seconds
         if av.rate > 0 {
             listen?.played += Self.tickInterval
+        }
+        if av.currentItem?.status == .readyToPlay,
+           let liveLength = av.currentItem?.duration.seconds,
+           liveLength.isFinite, liveLength > 0,
+           abs(liveLength - progress.duration) > 0.5 {
+            progress.duration = liveLength
         }
         // Плавный переход: трек дошёл до начала своего окна затухания, и следующий
         // тоже допускает сведение. Повтор одного трека переходом не идёт.

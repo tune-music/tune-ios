@@ -92,7 +92,9 @@ enum CrossfadePlanner {
         currentDuration: Double,
         nextDuration: Double,
         setting: Int,
-        mix: Bool
+        mix: Bool,
+        ignoreCurrentFade: Bool = false,
+        ignoreNextFade: Bool = false
     ) -> FadeWindow? {
         guard setting != 0 else { return nil }
         if current.mediaType.map({ spokenTypes.contains($0) }) == true ||
@@ -104,10 +106,17 @@ enum CrossfadePlanner {
         let nextLength = (nextDuration.isFinite && nextDuration > 0) ? nextDuration : next.duration
         if nextLength > 0 && nextLength < 30 { return nil }
 
+        let currentMismatch = currentDuration.isFinite && currentDuration > 0 && current.duration > 0 && abs(currentDuration - current.duration) > 2.5
+        let nextMismatch = nextDuration.isFinite && nextDuration > 0 && next.duration > 0 && abs(nextDuration - next.duration) > 2.5
+        let currentFade = (ignoreCurrentFade || currentMismatch) ? nil : current.fade
+        let currentMixFade = (ignoreCurrentFade || currentMismatch) ? nil : current.mixFade
+        let nextFade = (ignoreNextFade || nextMismatch) ? nil : next.fade
+        let nextMixFade = (ignoreNextFade || nextMismatch) ? nil : next.mixFade
+
         if setting > 0 {
             let span = Double(min(max(setting, 1), 12))
             let outEnd: Double
-            if let markedEnd = current.fade?.outStop,
+            if let markedEnd = currentFade?.outStop,
                markedEnd >= currentLength * 0.5,
                markedEnd <= currentLength,
                currentLength - markedEnd <= 15 {
@@ -115,7 +124,7 @@ enum CrossfadePlanner {
             } else {
                 outEnd = currentLength
             }
-            let clampedInStart = min(max(next.fade?.inStart ?? 0, 0), 2.5)
+            let clampedInStart = min(max(nextFade?.inStart ?? 0, 0), 2.5)
             let inStart = (clampedInStart < 0.08 || (nextLength > 0 && clampedInStart >= nextLength * 0.15)) ? 0 : clampedInStart
             let outStart = max(0, outEnd - span)
             guard outEnd - outStart >= 0.3, outStart >= currentLength * 0.5 else { return nil }
@@ -123,8 +132,8 @@ enum CrossfadePlanner {
             return FadeWindow(outStart: outStart, outEnd: outEnd, inStart: inStart, inEnd: inEnd)
         }
 
-        if mix, let marked = current.mixFade ?? current.fade {
-            let incoming = next.mixFade ?? next.fade
+        if mix, let marked = currentMixFade ?? currentFade {
+            let incoming = nextMixFade ?? nextFade
             let outEnd = min(max(marked.outStop, 0), currentLength)
             let outStart = min(max(marked.outStart, 0), outEnd)
             guard outEnd - outStart >= 0.3, outStart >= currentLength * 0.5 else { return nil }
@@ -142,8 +151,8 @@ enum CrossfadePlanner {
             return FadeWindow(outStart: outStart, outEnd: outEnd, inStart: inStart, inEnd: inStart + inSpan)
         }
 
-        let marked = current.fade
-        let incoming = next.fade
+        let marked = currentFade
+        let incoming = nextFade
         let outEnd: Double
         if let marked, marked.outStop >= currentLength * 0.5 {
             outEnd = min(marked.outStop, currentLength)

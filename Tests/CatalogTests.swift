@@ -1134,5 +1134,21 @@ struct CatalogTests {
 
         let mixBShort = makeFadeTrack(id: "12", durationMs: 210_000, mixFade: FadePoints(inStart: 2.0, inStop: 2.3, outStart: 195.0, outStop: 205.0))
         checkWindow(CrossfadePlanner.window(current: mixA, next: mixBShort, currentDuration: 200, nextDuration: 210, setting: -1, mix: true), 185.0, 195.0, 2.0, 12.0, "Mix wave short in fallback")
+
+        let replacedCurrent = makeFadeTrack(
+            id: "ext1",
+            durationMs: 88_000,
+            fade: FadePoints(inStart: 0.0, inStop: 1.0, outStart: 82.0, outStop: 86.5),
+            mixFade: FadePoints(inStart: 0.0, inStop: 1.0, outStart: 80.0, outStop: 85.0)
+        )
+        let nextTrack = makeFadeTrack(
+            id: "next1",
+            durationMs: 120_000,
+            fade: FadePoints(inStart: 0.2, inStop: 2.2, outStart: 115.0, outStop: 119.0)
+        )
+        checkWindow(CrossfadePlanner.window(current: replacedCurrent, next: nextTrack, currentDuration: 98, nextDuration: 120, setting: 5, mix: false), 93.0, 98.0, 0.2, 5.2, "Duration mismatch manual uses 98s")
+        checkWindow(CrossfadePlanner.window(current: replacedCurrent, next: nextTrack, currentDuration: 98, nextDuration: 120, setting: -1, mix: false), 94.8, 98.0, 0.2, 2.2, "Duration mismatch auto uses 98s")
+        checkWindow(CrossfadePlanner.window(current: replacedCurrent, next: nextTrack, currentDuration: 98, nextDuration: 120, setting: -1, mix: true), 94.8, 98.0, 0.2, 2.2, "Duration mismatch mix uses 98s")
+        checkWindow(CrossfadePlanner.window(current: replacedCurrent, next: nextTrack, currentDuration: 88, nextDuration: 120, setting: -1, mix: false, ignoreCurrentFade: true, ignoreNextFade: true), 84.0, 88.0, 0.0, 4.0, "ignoreCurrentFade/ignoreNextFade")
     }
 }

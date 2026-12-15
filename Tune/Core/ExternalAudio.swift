@@ -432,6 +432,19 @@ final class ExternalAudio: ObservableObject {
         if hit == nil {
             hit = await raceProviders([.audius, .invidious], track: track, query: query)
         }
+        if hit == nil {
+            let stripped = Self.stripParens(track.fullTitle)
+            if !stripped.isEmpty && stripped != track.fullTitle {
+                let fallbackQuery = "\(primaryArtist) \(stripped)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fallbackQuery.isEmpty && fallbackQuery != query {
+                    hit = await raceProviders(
+                        [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .youtubeMusic],
+                        track: track,
+                        query: fallbackQuery
+                    )
+                }
+            }
+        }
 
         if let hit {
             positiveCache[track.id] = hit
