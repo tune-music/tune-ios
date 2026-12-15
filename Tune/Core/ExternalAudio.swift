@@ -2,38 +2,47 @@ import Combine
 import CommonCrypto
 import Foundation
 
-enum ExternalAudioSource: String, Codable, Hashable {
+enum ExternalAudioSource: String, Codable, Hashable, Sendable {
+    case mp3uk
+    case hitmotop
     case lMusic
     case mp3pm
     case jioSaavn
     case soundCloud
     case youtubeMusic
+    case audius
     case invidious
 
     var shortName: String {
         switch self {
+        case .mp3uk: return "MP3uk"
+        case .hitmotop: return "Hitmotop"
         case .lMusic: return "LMusic"
         case .mp3pm: return "MP3.pm"
         case .jioSaavn: return "JioSaavn"
         case .soundCloud: return "SoundCloud"
         case .youtubeMusic: return "YT Music"
+        case .audius: return "Audius"
         case .invidious: return "Invidious"
         }
     }
 
     var displayName: String {
         switch self {
+        case .mp3uk: return "MP3uk"
+        case .hitmotop: return "Hitmotop"
         case .lMusic: return "LMusic"
         case .mp3pm: return "MP3.pm"
         case .jioSaavn: return "JioSaavn"
         case .soundCloud: return "SoundCloud"
         case .youtubeMusic: return "YouTube Music"
+        case .audius: return "Audius"
         case .invidious: return "Invidious"
         }
     }
 }
 
-struct ExternalAudioCandidate {
+struct ExternalAudioCandidate: Sendable {
     let id: String
     let title: String
     let artist: String
@@ -44,7 +53,7 @@ struct ExternalAudioCandidate {
     var isHls: Bool = false
 }
 
-struct ExternalAudioHit {
+struct ExternalAudioHit: Sendable {
     let source: ExternalAudioSource
     let url: URL
     let headers: [String: String]
@@ -77,9 +86,10 @@ final class ExternalAudio: ObservableObject {
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
     private var invidiousHostsAt: Date = .distantPast
+    private var scClientIdTask: Task<String?, Never>?
 
     private static let hitTTL: TimeInterval = 25 * 60
-    private static let missTTL: TimeInterval = 10 * 60
+    private static let missTTL: TimeInterval = 60
     private static let scIdTTL: TimeInterval = 24 * 60 * 60
     private static let invidiousTTL: TimeInterval = 6 * 60 * 60
     private static let jioSaavnKey = "38346591"
@@ -92,8 +102,8 @@ final class ExternalAudio: ObservableObject {
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 7
-        config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 25
         return URLSession(configuration: config)
     }()
 
@@ -241,6 +251,57 @@ final class ExternalAudio: ObservableObject {
         }
     }
 
+    nonisolated static func parseMp3UkHtml(_ html: String, baseURL: URL) -> [ExternalAudioCandidate] {
+        let chunks = html.components(separatedBy: "class=\"track-item ")
+        guard chunks.count > 1 else { return [] }
+        return chunks.dropFirst().compactMap { block in
+            guard let rawTrack = firstMatch(#"data-track="([^"]+)""#, in: block) else { return nil }
+            let cleanTrack = unescapeHtml(rawTrack).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTrack.isEmpty, let streamURL = resolveHttpsURL(cleanTrack, baseURL: baseURL) else { return nil }
+            let rawTitle = firstMatch(#"data-title="([^"]*)""#, in: block) ?? ""
+            let title = unescapeHtml(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let artist = unescapeHtml(firstMatch(#"data-artist="([^"]*)""#, in: block) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let durationMs = parseDurationMs(firstMatch(#"track-time[^>]*>\s*([0-9:]+)\s*<"#, in: block))
+            return ExternalAudioCandidate(
+                id: cleanTrack,
+                title: title,
+                artist: artist,
+                durationMs: durationMs,
+                source: .mp3uk,
+                streamURL: streamURL.absoluteString
+            )
+        }
+    }
+
+    nonisolated static func parseHitmotopHtml(_ html: String) -> [ExternalAudioCandidate] {
+        let chunks = html.components(separatedBy: "class=\"tracks__item")
+        guard chunks.count > 1, let hitBase = URL(string: "https://rus.hitmotop.com/") else { return [] }
+        return chunks.dropFirst().compactMap { block in
+            guard let rawMeta = firstMatch(#"data-musmeta='([^']+)'"#, in: block)
+                ?? firstMatch(#"data-musmeta="([^"]+)""#, in: block),
+                  let metaData = unescapeHtml(rawMeta).data(using: .utf8) else { return nil }
+            let json = JSON.parse(metaData)
+            guard json.isObject else { return nil }
+            let rawURL = (json["url"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let streamURL = resolveHttpsURL(rawURL, baseURL: hitBase) else { return nil }
+            let rawTitle = json["title"].string ?? ""
+            let title = unescapeHtml(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let artist = unescapeHtml(json["artist"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = json["id"].idText.flatMap { $0.isEmpty ? nil : $0 } ?? streamURL.absoluteString
+            let durationMs = parseDurationMs(firstMatch(#"track__fulltime[^>]*>\s*([0-9:]+)\s*<"#, in: block))
+            return ExternalAudioCandidate(
+                id: id,
+                title: title,
+                artist: artist,
+                durationMs: durationMs,
+                source: .hitmotop,
+                streamURL: streamURL.absoluteString
+            )
+        }
+    }
+
     nonisolated static func decryptJioSaavnUrl(_ encrypted: String) -> String? {
         let clean = encrypted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
@@ -363,12 +424,14 @@ final class ExternalAudio: ObservableObject {
         let query = "\(primaryArtist) \(track.fullTitle)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
 
-        var hit = await tryLMusic(track: track, query: query)
-        if hit == nil { hit = await tryMp3Pm(track: track, query: query) }
-        if hit == nil { hit = await tryJioSaavn(track: track, query: query) }
-        if hit == nil { hit = await trySoundCloud(track: track, query: query) }
-        if hit == nil { hit = await tryYouTubeMusic(track: track, query: query) }
-        if hit == nil { hit = await tryInvidiousAuto(track: track, query: query) }
+        var hit = await raceProviders(
+            [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud, .youtubeMusic],
+            track: track,
+            query: query
+        )
+        if hit == nil {
+            hit = await raceProviders([.audius, .invidious], track: track, query: query)
+        }
 
         if let hit {
             positiveCache[track.id] = hit
@@ -380,6 +443,39 @@ final class ExternalAudio: ObservableObject {
             clearActive(track.id)
         }
         return hit
+    }
+
+    private enum ResolveProvider: Sendable {
+        case mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, youtubeMusic, audius, invidious
+    }
+
+    private func runProvider(_ provider: ResolveProvider, track: Track, query: String) async -> ExternalAudioHit? {
+        switch provider {
+        case .mp3uk: return await tryMp3Uk(track: track, query: query)
+        case .hitmotop: return await tryHitmotop(track: track, query: query)
+        case .lMusic: return await tryLMusic(track: track, query: query)
+        case .mp3pm: return await tryMp3Pm(track: track, query: query)
+        case .jioSaavn: return await tryJioSaavn(track: track, query: query)
+        case .soundCloud: return await trySoundCloud(track: track, query: query)
+        case .youtubeMusic: return await tryYouTubeMusic(track: track, query: query)
+        case .audius: return await tryAudius(track: track, query: query)
+        case .invidious: return await tryInvidiousAuto(track: track, query: query)
+        }
+    }
+
+    private func raceProviders(_ providers: [ResolveProvider], track: Track, query: String) async -> ExternalAudioHit? {
+        await withTaskGroup(of: ExternalAudioHit?.self) { group -> ExternalAudioHit? in
+            for provider in providers {
+                group.addTask { await self.runProvider(provider, track: track, query: query) }
+            }
+            for await result in group {
+                if let hit = result {
+                    group.cancelAll()
+                    return hit
+                }
+            }
+            return nil
+        }
     }
 
     nonisolated static func resolveHttpsURL(_ raw: String, baseURL: URL) -> URL? {
@@ -462,15 +558,35 @@ final class ExternalAudio: ObservableObject {
         let handle = try FileHandle(forWritingTo: temp)
         defer { try? handle.close() }
 
-        for segmentURL in segments {
-            var req = URLRequest(url: segmentURL)
-            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-            let (data, response) = try await session.data(for: req)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code) else {
-                throw APIError.server("Ошибка загрузки потока")
+        var offset = 0
+        while offset < segments.count {
+            let batchEnd = min(offset + 6, segments.count)
+            let batch = Array(offset..<batchEnd)
+            let chunks = try await withThrowingTaskGroup(of: (Int, Data).self) { group -> [(Int, Data)] in
+                for idx in batch {
+                    let segmentURL = segments[idx]
+                    group.addTask {
+                        var req = URLRequest(url: segmentURL)
+                        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                        let (data, response) = try await self.session.data(for: req)
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                        guard (200..<300).contains(code) else {
+                            throw APIError.server("Ошибка загрузки потока")
+                        }
+                        return (idx, data)
+                    }
+                }
+                var collected: [(Int, Data)] = []
+                collected.reserveCapacity(batch.count)
+                for try await item in group {
+                    collected.append(item)
+                }
+                return collected.sorted { $0.0 < $1.0 }
             }
-            try handle.write(contentsOf: data)
+            for (_, data) in chunks {
+                try handle.write(contentsOf: data)
+            }
+            offset = batchEnd
         }
         try handle.close()
         try? FileManager.default.removeItem(at: destination)
@@ -517,20 +633,18 @@ final class ExternalAudio: ObservableObject {
         .map(\.0)
     }
 
-    private func tryLMusic(track: Track, query: String) async -> ExternalAudioHit? {
-        let headers = ["User-Agent": Self.webUA, "Referer": "https://lmusic.kz/"]
-        guard let html = await getText(
-            "https://lmusic.kz/search?q=\(encode(query))",
-            headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
-            maxBytes: 1024 * 1024
-        ) else { return nil }
-        let candidates = Self.parseLMusicHtml(html)
+    private func probeRankedCandidates(
+        track: Track,
+        candidates: [ExternalAudioCandidate],
+        headers: [String: String],
+        source: ExternalAudioSource
+    ) async -> ExternalAudioHit? {
         for candidate in rank(candidates, for: track).prefix(2) {
             guard let urlStr = candidate.streamURL, let url = URL(string: urlStr) else { continue }
             let probe = await probeStream(url, headers: headers)
             if probe.ok {
                 return ExternalAudioHit(
-                    source: .lMusic,
+                    source: source,
                     url: url,
                     headers: headers,
                     title: candidate.title,
@@ -545,32 +659,75 @@ final class ExternalAudio: ObservableObject {
         return nil
     }
 
+    private func tryMp3Uk(track: Track, query: String) async -> ExternalAudioHit? {
+        let (_, html, finalURL) = await getTextWithFinalURL(
+            "https://mp3uk.net/search?q=\(encodePlus(query))",
+            headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
+            maxBytes: 1024 * 1024
+        )
+        guard let html, let baseURL = finalURL else { return nil }
+        let candidates = Self.parseMp3UkHtml(html, baseURL: baseURL)
+        let headers = ["User-Agent": Self.webUA, "Referer": baseURL.absoluteString]
+        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .mp3uk)
+    }
+
+    private func tryHitmotop(track: Track, query: String) async -> ExternalAudioHit? {
+        guard let html = await getText(
+            "https://rus.hitmotop.com/search?q=\(encodePlus(query))",
+            headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
+            maxBytes: 1024 * 1024
+        ) else { return nil }
+        let candidates = Self.parseHitmotopHtml(html)
+        let headers = ["User-Agent": Self.webUA, "Referer": "https://rus.hitmotop.com/"]
+        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .hitmotop)
+    }
+
+    private func tryLMusic(track: Track, query: String) async -> ExternalAudioHit? {
+        let headers = ["User-Agent": Self.webUA, "Referer": "https://lmusic.kz/"]
+        guard let html = await getText(
+            "https://lmusic.kz/search?q=\(encodePlus(query))",
+            headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
+            maxBytes: 1024 * 1024
+        ) else { return nil }
+        let candidates = Self.parseLMusicHtml(html)
+        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .lMusic)
+    }
+
     private func tryMp3Pm(track: Track, query: String) async -> ExternalAudioHit? {
         let headers = ["User-Agent": Self.webUA, "Referer": "https://mp3.pm/"]
         guard let html = await getText(
-            "https://mp3.pm/s/f/\(encode(query.lowercased()))/",
+            "https://mp3.pm/s/f/\(encodePlus(query.lowercased()))/",
             headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
             maxBytes: 1024 * 1024
         ) else { return nil }
         let candidates = Self.parseMp3PmHtml(html)
-        for candidate in rank(candidates, for: track).prefix(2) {
-            guard let urlStr = candidate.streamURL, let url = URL(string: urlStr) else { continue }
-            let probe = await probeStream(url, headers: headers)
-            if probe.ok {
-                return ExternalAudioHit(
-                    source: .mp3pm,
-                    url: url,
-                    headers: headers,
-                    title: candidate.title,
-                    artist: candidate.artist,
-                    durationMs: candidate.durationMs,
-                    isHls: false,
-                    supportsRange: probe.supportsRange,
-                    fetchedAt: Date()
-                )
-            }
+        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .mp3pm)
+    }
+
+    private func tryAudius(track: Track, query: String) async -> ExternalAudioHit? {
+        let headers = ["User-Agent": Self.webUA]
+        guard let json = await getJSON(
+            "https://api.audius.co/v1/tracks/search?query=\(encode(query))",
+            headers: headers
+        ), json.isObject else { return nil }
+        let candidates: [ExternalAudioCandidate] = json["data"].array.compactMap { item in
+            guard let id = item["id"].idText, !id.isEmpty,
+                  let title = item["title"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            let name = item["user"]["name"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let handle = item["user"]["handle"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artist = name.isEmpty ? handle : name
+            let durationMs = max(0, (item["duration"].int ?? 0) * 1000)
+            return ExternalAudioCandidate(
+                id: id,
+                title: title,
+                artist: artist,
+                durationMs: durationMs,
+                source: .audius,
+                streamURL: "https://api.audius.co/v1/tracks/\(encode(id))/stream"
+            )
         }
-        return nil
+        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .audius)
     }
 
     private func tryJioSaavn(track: Track, query: String) async -> ExternalAudioHit? {
@@ -781,7 +938,7 @@ final class ExternalAudio: ObservableObject {
             let parts = subtitleRuns.compactMap { $0["text"].string?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && $0 != "•" }
             let durationMs = Self.parseDurationMs(parts.last)
-            let skipWords: Set<String> = ["трек", "song", "видео", "video"]
+            let skipWords: Set<String> = ["трек", "песня", "сингл", "альбом", "song", "single", "album", "видео", "video"]
             let artist = parts.first { Self.parseDurationMs($0) == 0 && !skipWords.contains($0.lowercased()) } ?? ""
             return ExternalAudioCandidate(id: videoId, title: title, artist: artist, durationMs: durationMs, source: .youtubeMusic)
         }
@@ -911,28 +1068,37 @@ final class ExternalAudio: ObservableObject {
            Date().timeIntervalSince1970 - defaults.double(forKey: "scClientIdAt") < Self.scIdTTL {
             return cached
         }
-        guard let html = await getText("https://soundcloud.com", headers: ["User-Agent": Self.webUA]) else { return nil }
-        guard let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#),
-              let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#),
-              let queryIdRegex = try? NSRegularExpression(pattern: #"client_id=([a-zA-Z0-9]{32})"#) else {
+        if !forceRefresh, let inFlight = scClientIdTask {
+            return await inFlight.value
+        }
+        let task = Task<String?, Never> { @MainActor in
+            guard let html = await self.getText("https://soundcloud.com", headers: ["User-Agent": Self.webUA]) else { return nil }
+            guard let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#),
+                  let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#),
+                  let queryIdRegex = try? NSRegularExpression(pattern: #"client_id=([a-zA-Z0-9]{32})"#) else {
+                return nil
+            }
+            let range = NSRange(html.startIndex..<html.endIndex, in: html)
+            let scriptURLs = scriptRegex.matches(in: html, range: range).compactMap {
+                Range($0.range, in: html).map { String(html[$0]) }
+            }.reversed()
+            for scriptURL in scriptURLs.prefix(12) {
+                guard let js = await self.getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 8 * 1024 * 1024) else { continue }
+                let jsRange = NSRange(js.startIndex..<js.endIndex, in: js)
+                let match = idRegex.firstMatch(in: js, range: jsRange) ?? queryIdRegex.firstMatch(in: js, range: jsRange)
+                if let match, let idRange = Range(match.range(at: 1), in: js) {
+                    let found = String(js[idRange])
+                    defaults.set(found, forKey: "scClientId")
+                    defaults.set(Date().timeIntervalSince1970, forKey: "scClientIdAt")
+                    return found
+                }
+            }
             return nil
         }
-        let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        let scriptURLs = scriptRegex.matches(in: html, range: range).compactMap {
-            Range($0.range, in: html).map { String(html[$0]) }
-        }.reversed()
-        for scriptURL in scriptURLs.prefix(12) {
-            guard let js = await getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 8 * 1024 * 1024) else { continue }
-            let jsRange = NSRange(js.startIndex..<js.endIndex, in: js)
-            let match = idRegex.firstMatch(in: js, range: jsRange) ?? queryIdRegex.firstMatch(in: js, range: jsRange)
-            if let match, let idRange = Range(match.range(at: 1), in: js) {
-                let found = String(js[idRange])
-                defaults.set(found, forKey: "scClientId")
-                defaults.set(Date().timeIntervalSince1970, forKey: "scClientIdAt")
-                return found
-            }
-        }
-        return nil
+        scClientIdTask = task
+        let value = await task.value
+        scClientIdTask = nil
+        return value
     }
 
     private func collectRenderers(_ node: JSON, key: String, out: inout [JSON]) {
@@ -951,7 +1117,13 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func encode(_ text: String) -> String {
-        text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: ":#[]@!$&'()*+,;=/\\?")
+        return text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text
+    }
+
+    private func encodePlus(_ text: String) -> String {
+        encode(text).replacingOccurrences(of: "%20", with: "+")
     }
 
     private func getText(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> String? {
@@ -959,17 +1131,23 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func getTextWithStatus(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> (Int, String?) {
-        guard urlString.hasPrefix("https://"), let url = URL(string: urlString) else { return (0, nil) }
+        let (code, text, _) = await getTextWithFinalURL(urlString, headers: headers, maxBytes: maxBytes)
+        return (code, text)
+    }
+
+    private func getTextWithFinalURL(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> (Int, String?, URL?) {
+        guard urlString.hasPrefix("https://"), let url = URL(string: urlString) else { return (0, nil, nil) }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
             let (data, response) = try await session.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code), data.count <= maxBytes else { return (code, nil) }
-            return (code, String(data: data, encoding: .utf8))
+            let finalURL = response.url ?? url
+            guard (200..<300).contains(code), data.count <= maxBytes else { return (code, nil, finalURL) }
+            return (code, String(data: data, encoding: .utf8), finalURL)
         } catch {
-            return (0, nil)
+            return (0, nil, nil)
         }
     }
 
