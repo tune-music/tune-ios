@@ -164,10 +164,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 - <<'EOF'
+          import json, os
+          from pathlib import Path
+
+          header = f"Неподписанный .ipa для установки через SideStore или AltStore. Собран из {os.environ['GITHUB_SHA'][:7]}."
+          changes = json.loads(Path("Tune/changes.json").read_text(encoding="utf-8"))
+          items = changes[0]["items"] if changes else []
+          lines = [header]
+          if items:
+              lines.append("")
+              lines.extend("• " + item for item in items)
+          Path("release-notes.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          EOF
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest Tune.ipa altstore.json \
             --title "Последняя сборка 0.1.${{ github.run_number }}" \
-            --notes "Неподписанный .ipa для установки через SideStore или AltStore. Собран из ${GITHUB_SHA::7}." \
+            --notes-file release-notes.txt \
             --latest --target "$GITHUB_SHA"
 
   # Снимки экранов в симуляторе на демо-данных: по ним проверяется интерфейс.
