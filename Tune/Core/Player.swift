@@ -590,6 +590,14 @@ final class Player: NSObject, ObservableObject {
             let file = try await TrackFiles.versionFile(for: track, version: version, quality: Settings.streamQuality)
             return (await localAudioItem(file), version)
         }
+        if ExternalAudio.shared.hasPinnedHit(track.id), !Connectivity.shared.offline, !track.isCatalog {
+            if let file = TrackFiles.existing(id: "ext-\(track.id)", in: Storage.stream) {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                ExternalAudio.shared.restoreSource(track.id)
+                return (await localAudioItem(file), nil)
+            }
+            return try await makeExternalItem(track, viaFile: viaFile)
+        }
         if let file = Uncensor.shared.localAudio(track.id) {
             ExternalAudio.shared.clearActive(track.id)
             return (await localAudioItem(file), .uncensored)

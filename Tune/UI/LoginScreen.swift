@@ -145,10 +145,11 @@ private struct LoginWeb: UIViewRepresentable {
 
 struct VkLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var checkTrigger = 0
 
     var body: some View {
         NavigationStack {
-            VkLoginWeb {
+            VkLoginWeb(checkTrigger: checkTrigger) {
                 Session.shared.show("ВКонтакте подключён")
                 dismiss()
             }
@@ -159,12 +160,16 @@ struct VkLoginSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { checkTrigger += 1 }
+                }
             }
         }
     }
 }
 
 private struct VkLoginWeb: UIViewRepresentable {
+    let checkTrigger: Int
     let onDone: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -181,20 +186,53 @@ private struct VkLoginWeb: UIViewRepresentable {
         if let url = URL(string: "https://m.vk.ru/") {
             view.load(URLRequest(url: url))
         }
+        context.coordinator.startPolling(webView: view)
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func updateUIView(_ view: WKWebView, context: Context) {
+        if checkTrigger != context.coordinator.lastCheckTrigger {
+            context.coordinator.lastCheckTrigger = checkTrigger
+            context.coordinator.checkCookies(from: view, manual: true)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.stopPolling()
+    }
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
-        private static let domains = ["vk.ru", "vk.com", "vk.me", "id.vk.com", "id.vk.ru", "login.vk.ru", "login.vk.com"]
+        private static let domains = [
+            "vk.ru", "vk.com", "vk.me", "id.vk.com", "id.vk.ru",
+            "login.vk.ru", "login.vk.com", "vkid.ru",
+            "mail.ru", "my.mail.ru", "account.mail.ru",
+        ]
         private let onDone: () -> Void
         private var finished = false
         private var exchanging = false
+        private var lastTriedCookie = ""
+        private var pollTask: Task<Void, Never>?
+        var lastCheckTrigger = 0
 
         init(onDone: @escaping () -> Void) {
             self.onDone = onDone
+        }
+
+        func startPolling(webView: WKWebView) {
+            pollTask?.cancel()
+            pollTask = Task { @MainActor [weak self, weak webView] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard let self, let webView, !self.finished, !Task.isCancelled else { break }
+                    self.checkCookies(from: webView, manual: false)
+                }
+            }
+        }
+
+        func stopPolling() {
+            pollTask?.cancel()
+            pollTask = nil
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -212,7 +250,16 @@ private struct VkLoginWeb: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !finished, !exchanging else { return }
+            checkCookies(from: webView, manual: false)
+        }
+
+        func checkCookies(from webView: WKWebView, manual: Bool) {
+            guard !finished else { return }
+            if exchanging {
+                if manual { Session.shared.show("Проверяем вход…") }
+                return
+            }
+            let currentPath = webView.url?.path ?? ""
             let store = webView.configuration.websiteDataStore.httpCookieStore
             store.getAllCookies { [weak self] cookies in
                 Task { @MainActor [weak self] in
@@ -220,18 +267,27 @@ private struct VkLoginWeb: UIViewRepresentable {
                     var pairs: [String: String] = [:]
                     for cookie in cookies {
                         let domain = cookie.domain.lowercased()
-                        if domain.hasSuffix("vk.ru") || domain.hasSuffix("vk.com") {
+                        if domain.hasSuffix("vk.ru") || domain.hasSuffix("vk.com") || domain.hasSuffix("vkid.ru") {
                             pairs[cookie.name] = cookie.value
                         }
                     }
                     let merged = pairs.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-                    guard merged.contains("remixsid=") else { return }
+                    let hasSession = merged.contains("remixsid=") || merged.contains("remixdsid=") || merged.contains("remixnsid=")
+                    guard hasSession else {
+                        if manual { Session.shared.show("Сначала войдите в аккаунт ВКонтакте") }
+                        return
+                    }
+                    if !manual && merged == self.lastTriedCookie { return }
+                    self.lastTriedCookie = merged
                     self.exchanging = true
                     let ok = await ExternalAudio.shared.connectVk(cookie: merged)
                     self.exchanging = false
                     if ok && !self.finished {
                         self.finished = true
+                        self.stopPolling()
                         self.onDone()
+                    } else if manual || currentPath.contains("/feed") || currentPath.contains("/audio") || currentPath.contains("/menu") {
+                        Session.shared.show("Не удалось завершить вход во ВКонтакте, попробуйте ещё раз")
                     }
                 }
             }
