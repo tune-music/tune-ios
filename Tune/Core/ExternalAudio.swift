@@ -120,6 +120,7 @@ final class ExternalAudio: ObservableObject {
     private var positiveCache: [String: ExternalAudioHit] = [:]
     private var pinnedHits: [String: ExternalAudioHit] = [:]
     private var pinnedRecords: [String: PinnedExternalRecord] = [:]
+    private var pinnedFiles: [String: URL] = [:]
     private var optionsCache: [String: (options: [ExternalAudioOption], fetchedAt: Date)] = [:]
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
@@ -135,6 +136,7 @@ final class ExternalAudio: ObservableObject {
         "Origin": "https://vk.ru",
         "Referer": "https://vk.ru/",
     ]
+    private static let audioExtensions: Set<String> = ["mp3", "m4a", "flac", "aac", "wav", "aiff", "caf", "mp4"]
     private static let hitTTL: TimeInterval = 25 * 60
     private static let missTTL: TimeInterval = 60
     private static let scIdTTL: TimeInterval = 24 * 60 * 60
@@ -156,6 +158,12 @@ final class ExternalAudio: ObservableObject {
 
     private init() {
         pinnedRecords = Storage.load("pinned_external.json", as: [String: PinnedExternalRecord].self) ?? [:]
+        if let files = try? FileManager.default.contentsOfDirectory(at: Storage.pinned, includingPropertiesForKeys: nil) {
+            for file in files where Self.audioExtensions.contains(file.pathExtension.lowercased()) {
+                let id = file.deletingPathExtension().lastPathComponent
+                if !id.isEmpty { pinnedFiles[id] = file }
+            }
+        }
         if let saved = Storage.load("vk_session.json", as: VkSessionRecord.self),
            !saved.cookie.isEmpty || !saved.token.isEmpty {
             vkSession = saved
@@ -230,7 +238,7 @@ final class ExternalAudio: ObservableObject {
     }
 
     func pinnedFileURL(_ trackID: String) -> URL? {
-        TrackFiles.existing(id: trackID, in: Storage.pinned)
+        pinnedFiles[trackID]
     }
 
     func pinnedRecord(_ trackID: String) -> PinnedExternalRecord? {
@@ -238,7 +246,7 @@ final class ExternalAudio: ObservableObject {
     }
 
     func hasPinnedVariant(_ trackID: String) -> Bool {
-        pinnedFileURL(trackID) != nil || pinnedRecords[trackID] != nil || pinnedHits[trackID] != nil
+        pinnedFiles[trackID] != nil || pinnedRecords[trackID] != nil || pinnedHits[trackID] != nil
     }
 
     func savePinnedVariant(for track: Track, hit: ExternalAudioHit) async throws -> URL {
@@ -259,6 +267,7 @@ final class ExternalAudio: ObservableObject {
             target = try await TrackFiles.download(id: track.id, from: source, to: Storage.pinned)
         }
         TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
+        pinnedFiles[track.id] = target
         pinnedRecords[track.id] = PinnedExternalRecord(
             source: hit.source,
             url: hit.url.absoluteString,
@@ -272,6 +281,7 @@ final class ExternalAudio: ObservableObject {
     }
 
     func clearPinnedVariant(_ trackID: String) {
+        pinnedFiles.removeValue(forKey: trackID)
         TrackFiles.remove(id: trackID, in: Storage.pinned)
         TrackFiles.remove(id: "ext-\(trackID)", in: Storage.stream)
         if pinnedRecords.removeValue(forKey: trackID) != nil {

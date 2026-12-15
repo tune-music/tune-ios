@@ -41,10 +41,10 @@ struct SearchScreen: View {
         let tab: SearchTab
     }
 
-    @EnvironmentObject private var player: Player
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var session: Session
     @ObservedObject private var connectivity = Connectivity.shared
+    private var player: Player { Player.shared }
     @Environment(\.navigate) private var navigate
     @State private var query = Demo.screen == "search" ? "queen" : ""
     @State private var tab = SearchTab.all

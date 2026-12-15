@@ -1838,9 +1838,9 @@ struct ArtistScreen: View {
     let id: String
     let name: String
 
-    @EnvironmentObject private var player: Player
     @EnvironmentObject private var session: Session
     @ObservedObject private var connectivity = Connectivity.shared
+    private var player: Player { Player.shared }
     @Environment(\.navigate) private var navigate
     @State private var page: ArtistPage?
     @State private var offlineFallback = false
