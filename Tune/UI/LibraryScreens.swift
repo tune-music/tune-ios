@@ -5,8 +5,8 @@ import SwiftUI
 struct LibraryScreen: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
-    @EnvironmentObject private var player: Player
     @ObservedObject private var now = Player.shared.now
+    private var player: Player { Player.shared }
     @Environment(\.navigate) private var navigate
     @State private var creating = false
     @State private var importing = false

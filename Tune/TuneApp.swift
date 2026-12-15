@@ -177,7 +177,6 @@ extension EnvironmentValues {
 
 struct RootView: View {
     @EnvironmentObject private var session: Session
-    @EnvironmentObject private var player: Player
     @StateObject private var router = Router.shared
     @ObservedObject private var playerWindow = PlayerWindow.shared
     @State private var picking: Track? = Demo.screen == "picker" ? Demo.data.tracks.first : nil
@@ -185,6 +184,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var hasTrack = Player.shared.now.id != nil
+    @State private var errorText: String? = Player.shared.errorText
     @AppStorage("minimizeMiniPlayer") private var minimizeMiniPlayer = true
 
     var body: some View {
@@ -226,6 +226,9 @@ struct RootView: View {
         .onReceive(Player.shared.now.$id.map { $0 != nil }.removeDuplicates()) { visible in
             if hasTrack != visible { hasTrack = visible }
         }
+        .onReceive(Player.shared.$errorText.removeDuplicates()) { text in
+            if errorText != text { errorText = text }
+        }
         .onReceive(Connectivity.shared.$online.dropFirst()) { online in
             Ynison.shared.updateConnection()
             guard online, !Settings.offlineMode else { return }
@@ -241,13 +244,21 @@ struct RootView: View {
         .alert("Tune", isPresented: errorShown) {
             Button("Понятно", role: .cancel) {}
         } message: {
-            Text(player.errorText ?? "")
+            Text(errorText ?? "")
         }
     }
 
     /// Пока открыт плеер, ошибку показывает его окно: оно лежит поверх этого.
     private var errorShown: Binding<Bool> {
-        Binding(get: { player.errorText != nil && !playerWindow.visible }, set: { if !$0 { player.errorText = nil } })
+        Binding(
+            get: { errorText != nil && !playerWindow.visible },
+            set: {
+                if !$0 {
+                    Player.shared.errorText = nil
+                    errorText = nil
+                }
+            }
+        )
     }
 
     private var tabs: some View {
@@ -299,9 +310,6 @@ struct TabRoot<Content: View>: View {
     private let content: Content
     @EnvironmentObject private var router: Router
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Вкладка проявляется, когда на неё переключились.
-    @State private var shown = true
 
     init(index: Int, @ViewBuilder content: () -> Content) {
         self.index = index
@@ -321,20 +329,13 @@ struct TabRoot<Content: View>: View {
 
     private var stack: some View {
         NavigationStack(path: $router.paths[index]) {
-            inset(content.opacity(shown ? 1 : 0))
+            inset(content)
                 .navigationDestination(for: Route.self) { route in
                     inset(destination(route))
                 }
         }
         .tint(Theme.text)
         .environment(\.navigate, { router.paths[index].append($0) })
-        .onChange(of: router.tab) { tab in
-            guard tab == index, !reduceMotion else { return }
-            shown = false
-            DispatchQueue.main.async {
-                withAnimation(.easeOut(duration: 0.22)) { shown = true }
-            }
-        }
     }
 
     @ViewBuilder private func inset<V: View>(_ view: V) -> some View {
