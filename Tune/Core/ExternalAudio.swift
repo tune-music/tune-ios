@@ -102,8 +102,8 @@ final class ExternalAudio: ObservableObject {
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForRequest = 16
+        config.timeoutIntervalForResource = 28
         return URLSession(configuration: config)
     }()
 
@@ -177,7 +177,7 @@ final class ExternalAudio: ObservableObject {
     }
 
     nonisolated static func normalizeText(_ text: String) -> String {
-        let lowered = text.lowercased().replacingOccurrences(of: "ё", with: "е")
+        let lowered = text.precomposedStringWithCanonicalMapping.lowercased().replacingOccurrences(of: "ё", with: "е")
         let mapped = lowered.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
         return String(mapped).split(separator: " ").joined(separator: " ")
     }
@@ -409,13 +409,14 @@ final class ExternalAudio: ObservableObject {
         return score >= 60 ? score : -1
     }
 
-    func resolve(_ track: Track) async -> ExternalAudioHit? {
+    func resolve(_ track: Track, exclude: Set<ExternalAudioSource> = []) async -> ExternalAudioHit? {
         let now = Date()
-        if let cached = positiveCache[track.id], now.timeIntervalSince(cached.fetchedAt) < Self.hitTTL {
-            activeSources[track.id] = cached.source
+        if let cached = positiveCache[track.id],
+           now.timeIntervalSince(cached.fetchedAt) < Self.hitTTL,
+           !exclude.contains(cached.source) {
             return cached
         }
-        if let missedAt = negativeCache[track.id], now.timeIntervalSince(missedAt) < Self.missTTL {
+        if exclude.isEmpty, let missedAt = negativeCache[track.id], now.timeIntervalSince(missedAt) < Self.missTTL {
             clearActive(track.id)
             return nil
         }
@@ -424,33 +425,29 @@ final class ExternalAudio: ObservableObject {
         let query = "\(primaryArtist) \(track.fullTitle)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
 
-        var hit = await raceProviders(
-            [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud, .youtubeMusic],
-            track: track,
-            query: query
-        )
-        if hit == nil {
-            hit = await raceProviders([.audius, .invidious], track: track, query: query)
-        }
+        var hit = await resolveQuery(track, query: query, exclude: exclude, includeTier2: true, includeSoundCloud: true)
         if hit == nil {
             let stripped = Self.stripParens(track.fullTitle)
             if !stripped.isEmpty && stripped != track.fullTitle {
                 let fallbackQuery = "\(primaryArtist) \(stripped)".trimmingCharacters(in: .whitespacesAndNewlines)
                 if !fallbackQuery.isEmpty && fallbackQuery != query {
-                    hit = await raceProviders(
-                        [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .youtubeMusic],
-                        track: track,
-                        query: fallbackQuery
-                    )
+                    hit = await resolveQuery(track, query: fallbackQuery, exclude: exclude, includeTier2: false, includeSoundCloud: false)
                 }
+            }
+        }
+        if hit == nil {
+            let folded = query.precomposedStringWithCanonicalMapping
+                .replacingOccurrences(of: "ё", with: "е")
+                .replacingOccurrences(of: "Ё", with: "Е")
+            if folded != query && !folded.isEmpty {
+                hit = await resolveQuery(track, query: folded, exclude: exclude, includeTier2: false, includeSoundCloud: false)
             }
         }
 
         if let hit {
             positiveCache[track.id] = hit
             negativeCache.removeValue(forKey: track.id)
-            activeSources[track.id] = hit.source
-        } else {
+        } else if exclude.isEmpty {
             positiveCache.removeValue(forKey: track.id)
             negativeCache[track.id] = now
             clearActive(track.id)
@@ -458,8 +455,69 @@ final class ExternalAudio: ObservableObject {
         return hit
     }
 
+    func resolveAndDownload<T>(_ track: Track, download: (ExternalAudioHit) async throws -> T) async throws -> (ExternalAudioHit, T) {
+        var failed: Set<ExternalAudioSource> = []
+        var lastError: Error?
+        for _ in 0..<3 {
+            guard let hit = await resolve(track, exclude: failed) else { break }
+            do {
+                let result = try await download(hit)
+                rememberSource(track.id, source: hit.source)
+                return (hit, result)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw error }
+                failed.insert(hit.source)
+                positiveCache.removeValue(forKey: track.id)
+                clearActive(track.id)
+                lastError = error
+            }
+        }
+        if failed.isEmpty {
+            throw APIError.server("Трек не найден в других сервисах")
+        }
+        negativeCache[track.id] = Date()
+        clearActive(track.id)
+        throw lastError ?? APIError.server("Трек не найден в других сервисах")
+    }
+
     private enum ResolveProvider: Sendable {
         case mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, youtubeMusic, audius, invidious
+
+        var source: ExternalAudioSource {
+            switch self {
+            case .mp3uk: return .mp3uk
+            case .hitmotop: return .hitmotop
+            case .lMusic: return .lMusic
+            case .mp3pm: return .mp3pm
+            case .jioSaavn: return .jioSaavn
+            case .soundCloud: return .soundCloud
+            case .youtubeMusic: return .youtubeMusic
+            case .audius: return .audius
+            case .invidious: return .invidious
+            }
+        }
+    }
+
+    private func resolveQuery(
+        _ track: Track,
+        query: String,
+        exclude: Set<ExternalAudioSource>,
+        includeTier2: Bool,
+        includeSoundCloud: Bool
+    ) async -> ExternalAudioHit? {
+        let tier1: [ResolveProvider] = [
+            .mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud,
+        ].filter { provider in
+            (includeSoundCloud || provider != .soundCloud) && !exclude.contains(provider.source)
+        }
+        if let hit = await raceProviders(tier1, track: track, query: query) {
+            return hit
+        }
+        guard includeTier2 else { return nil }
+        let tier2: [ResolveProvider] = [
+            .audius, .youtubeMusic, .invidious,
+        ].filter { !exclude.contains($0.source) }
+        return await raceProviders(tier2, track: track, query: query)
     }
 
     private func runProvider(_ provider: ResolveProvider, track: Track, query: String) async -> ExternalAudioHit? {
@@ -477,7 +535,8 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func raceProviders(_ providers: [ResolveProvider], track: Track, query: String) async -> ExternalAudioHit? {
-        await withTaskGroup(of: ExternalAudioHit?.self) { group -> ExternalAudioHit? in
+        guard !providers.isEmpty else { return nil }
+        return await withTaskGroup(of: ExternalAudioHit?.self) { group -> ExternalAudioHit? in
             for provider in providers {
                 group.addTask { await self.runProvider(provider, track: track, query: query) }
             }
@@ -606,13 +665,15 @@ final class ExternalAudio: ObservableObject {
         try FileManager.default.moveItem(at: temp, to: destination)
     }
 
-    private func probeStream(_ url: URL, headers: [String: String]) async -> StreamProbeResult {
+    private func probeStream(_ url: URL, headers: [String: String], requireFullGet: Bool = false) async -> StreamProbeResult {
         guard url.scheme?.lowercased() == "https" else {
             return StreamProbeResult(ok: false, supportsRange: false)
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        if !requireFullGet {
+            req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
             let (bytes, response) = try await session.bytes(for: req)
@@ -631,7 +692,8 @@ final class ExternalAudio: ObservableObject {
             }
             let ok = ct.isEmpty || ct.hasPrefix("audio/") || ct == "video/mp4" ||
                 ct == "application/octet-stream" || ct == "binary/octet-stream"
-            return StreamProbeResult(ok: ok, supportsRange: code == 206)
+            let supportsRange = requireFullGet ? true : (code == 206)
+            return StreamProbeResult(ok: ok, supportsRange: supportsRange)
         } catch {
             return StreamProbeResult(ok: false, supportsRange: false)
         }
@@ -990,7 +1052,7 @@ final class ExternalAudio: ObservableObject {
                 .first
             if let urlStr = best?["url"].string, let url = URL(string: urlStr) {
                 let headers = ["User-Agent": ua]
-                let probe = await probeStream(url, headers: headers)
+                let probe = await probeStream(url, headers: headers, requireFullGet: true)
                 if probe.ok {
                     return ExternalAudioHit(
                         source: .youtubeMusic,

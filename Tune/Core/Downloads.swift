@@ -396,27 +396,24 @@ final class Downloads: ObservableObject {
             let src = ExternalAudio.shared.savedSource(track.id) ?? .lMusic
             return (file, src)
         }
-        guard let hit = await ExternalAudio.shared.resolve(track) else {
-            throw TuneError("Трек не найден в других сервисах")
-        }
-        let file: URL
-        if hit.isHls {
-            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp3")
-            defer { try? FileManager.default.removeItem(at: temp) }
-            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
-            guard let ext = TrackFiles.format(of: temp) else {
-                throw TuneError("Файл трека не похож на аудио")
+        let (hit, file) = try await ExternalAudio.shared.resolveAndDownload(track) { candidateHit in
+            if candidateHit.isHls {
+                let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp3")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: candidateHit.url, headers: candidateHit.headers, to: temp)
+                guard let ext = TrackFiles.format(of: temp) else {
+                    throw TuneError("Файл трека не похож на аудио")
+                }
+                TrackFiles.remove(id: track.id, in: Storage.tracks)
+                let target = Storage.tracks.appendingPathComponent("\(track.id).\(ext)")
+                try FileManager.default.moveItem(at: temp, to: target)
+                progress(1)
+                return target
+            } else {
+                let source = TrackSource(urls: [candidateHit.url], key: nil, needsFile: true, headers: candidateHit.headers)
+                return try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: progress)
             }
-            TrackFiles.remove(id: track.id, in: Storage.tracks)
-            let target = Storage.tracks.appendingPathComponent("\(track.id).\(ext)")
-            try FileManager.default.moveItem(at: temp, to: target)
-            progress(1)
-            file = target
-        } else {
-            let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
-            file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: progress)
         }
-        ExternalAudio.shared.rememberSource(track.id, source: hit.source)
         return (file, hit.source)
     }
 
