@@ -8,6 +8,7 @@ enum Storage {
     static let support: URL = make(.applicationSupportDirectory, keep: true)
     static let caches: URL = make(.cachesDirectory, keep: false)
     static let tracks: URL = sub(support, "Tracks")
+    static let pinned: URL = sub(support, "Pinned")
     static let covers: URL = sub(support, "Covers")
     static let stream: URL = sub(caches, "Stream")
     static let images: URL = sub(caches, "Covers")

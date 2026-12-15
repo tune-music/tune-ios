@@ -236,10 +236,11 @@ final class Player: NSObject, ObservableObject {
 
     static func canPlay(_ track: Track, offline: Bool, downloaded: Bool? = nil) -> Bool {
         let isDownloaded = downloaded ?? Downloads.shared.has(track.id)
+        let hasPinned = ExternalAudio.shared.pinnedFileURL(track.id) != nil
         if offline {
-            return isDownloaded || Uncensor.shared.localAudio(track.id) != nil
+            return isDownloaded || hasPinned || Uncensor.shared.localAudio(track.id) != nil
         }
-        return !track.unavailable || track.uncensored || track.isCatalog || isDownloaded ||
+        return !track.unavailable || track.uncensored || track.isCatalog || isDownloaded || hasPinned ||
             Uncensor.shared.hasAudio(track.id) || (Settings.externalFallback && !track.title.isEmpty && !track.isCatalog)
     }
 
@@ -590,6 +591,18 @@ final class Player: NSObject, ObservableObject {
             let file = try await TrackFiles.versionFile(for: track, version: version, quality: Settings.streamQuality)
             return (await localAudioItem(file), version)
         }
+        if let file = Uncensor.shared.localAudio(track.id) {
+            ExternalAudio.shared.clearActive(track.id)
+            return (await localAudioItem(file), .uncensored)
+        }
+        if let file = ExternalAudio.shared.pinnedFileURL(track.id) {
+            if let src = ExternalAudio.shared.pinnedRecord(track.id)?.source ?? ExternalAudio.shared.savedSource(track.id) {
+                ExternalAudio.shared.setActive(track.id, source: src)
+            } else {
+                ExternalAudio.shared.clearActive(track.id)
+            }
+            return (await localAudioItem(file), nil)
+        }
         if ExternalAudio.shared.hasPinnedHit(track.id), !Connectivity.shared.offline, !track.isCatalog {
             if let file = TrackFiles.existing(id: "ext-\(track.id)", in: Storage.stream) {
                 try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
@@ -597,10 +610,6 @@ final class Player: NSObject, ObservableObject {
                 return (await localAudioItem(file), nil)
             }
             return try await makeExternalItem(track, viaFile: viaFile)
-        }
-        if let file = Uncensor.shared.localAudio(track.id) {
-            ExternalAudio.shared.clearActive(track.id)
-            return (await localAudioItem(file), .uncensored)
         }
         if let file = Downloads.shared.fileURL(for: track.id) {
             if let extSrc = Downloads.shared.externalSource(for: track.id) {
@@ -784,7 +793,7 @@ final class Player: NSObject, ObservableObject {
 
     func resetExternalVariant(for track: Track) {
         TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
-        ExternalAudio.shared.clearPinnedHit(track.id)
+        ExternalAudio.shared.clearPinnedVariant(track.id)
         if current?.id == track.id {
             endCurrent(.skipped)
             load(index, autoplay: isPlaying, resume: 0)
@@ -1109,8 +1118,8 @@ final class Player: NSObject, ObservableObject {
             nextDuration: nextDuration,
             setting: Settings.crossfade,
             mix: mixWave,
-            ignoreCurrentFade: ExternalAudio.shared.activeSources[track.id] != nil || Uncensor.shared.localAudio(track.id) != nil,
-            ignoreNextFade: ExternalAudio.shared.activeSources[next.id] != nil || Uncensor.shared.localAudio(next.id) != nil
+            ignoreCurrentFade: ExternalAudio.shared.activeSources[track.id] != nil || Uncensor.shared.localAudio(track.id) != nil || ExternalAudio.shared.pinnedFileURL(track.id) != nil,
+            ignoreNextFade: ExternalAudio.shared.activeSources[next.id] != nil || Uncensor.shared.localAudio(next.id) != nil || ExternalAudio.shared.pinnedFileURL(next.id) != nil
         )
     }
 

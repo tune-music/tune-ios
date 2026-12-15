@@ -102,6 +102,14 @@ private struct VkSessionRecord: Codable {
     var userName: String
 }
 
+struct PinnedExternalRecord: Codable, Sendable {
+    var source: ExternalAudioSource
+    var url: String
+    var title: String
+    var artist: String
+    var durationMs: Int
+}
+
 @MainActor
 final class ExternalAudio: ObservableObject {
     static let shared = ExternalAudio()
@@ -111,6 +119,7 @@ final class ExternalAudio: ObservableObject {
 
     private var positiveCache: [String: ExternalAudioHit] = [:]
     private var pinnedHits: [String: ExternalAudioHit] = [:]
+    private var pinnedRecords: [String: PinnedExternalRecord] = [:]
     private var optionsCache: [String: (options: [ExternalAudioOption], fetchedAt: Date)] = [:]
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
@@ -146,6 +155,7 @@ final class ExternalAudio: ObservableObject {
     }()
 
     private init() {
+        pinnedRecords = Storage.load("pinned_external.json", as: [String: PinnedExternalRecord].self) ?? [:]
         if let saved = Storage.load("vk_session.json", as: VkSessionRecord.self),
            !saved.cookie.isEmpty || !saved.token.isEmpty {
             vkSession = saved
@@ -219,6 +229,57 @@ final class ExternalAudio: ObservableObject {
         return source
     }
 
+    func pinnedFileURL(_ trackID: String) -> URL? {
+        TrackFiles.existing(id: trackID, in: Storage.pinned)
+    }
+
+    func pinnedRecord(_ trackID: String) -> PinnedExternalRecord? {
+        pinnedRecords[trackID]
+    }
+
+    func hasPinnedVariant(_ trackID: String) -> Bool {
+        pinnedFileURL(trackID) != nil || pinnedRecords[trackID] != nil || pinnedHits[trackID] != nil
+    }
+
+    func savePinnedVariant(for track: Track, hit: ExternalAudioHit) async throws -> URL {
+        let target: URL
+        if hit.isHls {
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).part")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try await downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
+            guard let ext = TrackFiles.format(of: temp) else {
+                throw APIError.server("Формат аудиофайла не поддерживается")
+            }
+            TrackFiles.remove(id: track.id, in: Storage.pinned)
+            let dest = Storage.pinned.appendingPathComponent("\(track.id).\(ext)")
+            try FileManager.default.moveItem(at: temp, to: dest)
+            target = dest
+        } else {
+            let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
+            target = try await TrackFiles.download(id: track.id, from: source, to: Storage.pinned)
+        }
+        TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
+        pinnedRecords[track.id] = PinnedExternalRecord(
+            source: hit.source,
+            url: hit.url.absoluteString,
+            title: hit.title,
+            artist: hit.artist,
+            durationMs: hit.durationMs
+        )
+        Storage.save(pinnedRecords, "pinned_external.json")
+        pinHit(hit, for: track.id)
+        return target
+    }
+
+    func clearPinnedVariant(_ trackID: String) {
+        TrackFiles.remove(id: trackID, in: Storage.pinned)
+        TrackFiles.remove(id: "ext-\(trackID)", in: Storage.stream)
+        if pinnedRecords.removeValue(forKey: trackID) != nil {
+            Storage.save(pinnedRecords, "pinned_external.json")
+        }
+        clearPinnedHit(trackID)
+    }
+
     func pinHit(_ hit: ExternalAudioHit, for trackID: String) {
         pinnedHits[trackID] = hit
         positiveCache[trackID] = hit
@@ -238,7 +299,9 @@ final class ExternalAudio: ObservableObject {
     }
 
     func activeHitURL(_ trackID: String) -> URL? {
-        (pinnedHits[trackID] ?? positiveCache[trackID])?.url
+        pinnedHits[trackID]?.url
+            ?? pinnedRecords[trackID].flatMap { URL(string: $0.url) }
+            ?? positiveCache[trackID]?.url
     }
 
     nonisolated static func unescapeHtml(_ text: String) -> String {
