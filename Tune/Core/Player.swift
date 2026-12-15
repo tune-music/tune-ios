@@ -778,7 +778,7 @@ final class Player: NSObject, ObservableObject {
             endCurrent(.skipped)
             load(index, autoplay: true, resume: 0)
         } else {
-            play([track], at: 0, context: PlayContext(kind: "various", id: nil, name: track.fullTitle))
+            play([track], at: 0, context: .various(track.fullTitle))
         }
     }
 
