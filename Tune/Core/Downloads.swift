@@ -429,7 +429,12 @@ final class Downloads: ObservableObject {
             let file: URL
             let sourceVersion: TrackFiles.Version
             let extSource: ExternalAudioSource?
-            if track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id) {
+            if let pinned = ExternalAudio.shared.pinnedFileURL(track.id) {
+                let source = TrackSource(urls: [pinned], key: nil, needsFile: false)
+                file = try await TrackFiles.download(id: track.id, from: source, to: Storage.tracks, progress: reportProgress)
+                sourceVersion = .yandex
+                extSource = ExternalAudio.shared.pinnedRecord(track.id)?.source ?? ExternalAudio.shared.savedSource(track.id) ?? .lMusic
+            } else if track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id) {
                 guard Settings.externalFallback else { throw TuneError("Трек недоступен") }
                 let (extFile, src) = try await downloadExternal(track, progress: reportProgress)
                 file = extFile

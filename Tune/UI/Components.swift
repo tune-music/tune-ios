@@ -531,7 +531,7 @@ struct TrackMenu: View {
         } label: {
             Label("Добавить в плейлист", systemImage: "text.badge.plus")
         }
-        if Settings.externalFallback && !Settings.offlineMode && !track.isCatalog {
+        if (Settings.externalFallback && !Settings.offlineMode && !track.isCatalog) || ExternalAudio.shared.hasPinnedVariant(track.id) {
             Button {
                 done()
                 (onPickVariant ?? envPickVariant)(track)
@@ -1740,14 +1740,17 @@ struct ExternalVariantsSheet: View {
 
     init(track: Track) {
         self.track = track
-        let cached = ExternalAudio.shared.cachedOptions(track.id)
+        let isOffline = Connectivity.shared.offline || Settings.offlineMode
+        let cached = isOffline ? nil : ExternalAudio.shared.cachedOptions(track.id)
         _options = State(initialValue: cached ?? [])
-        _loading = State(initialValue: cached == nil)
+        _loading = State(initialValue: !isOffline && cached == nil)
     }
 
     var body: some View {
+        let isOffline = Connectivity.shared.offline || Settings.offlineMode
         let activeURL = externalAudio.activeHitURL(track.id)?.absoluteString
-        let activeSource = externalAudio.activeSources[track.id]
+        let activeSource = externalAudio.activeSources[track.id] ?? externalAudio.pinnedRecord(track.id)?.source
+        let isPinned = externalAudio.hasPinnedVariant(track.id)
         NavigationStack {
             List {
                 if !track.copyLabel.isEmpty {
@@ -1769,7 +1772,7 @@ struct ExternalVariantsSheet: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 } else {
-                    if externalAudio.hasPinnedHit(track.id) {
+                    if isPinned {
                         Button {
                             Player.shared.resetExternalVariant(for: track)
                             dismiss()
@@ -1780,13 +1783,40 @@ struct ExternalVariantsSheet: View {
                         }
                     }
                     if options.isEmpty {
-                        Text("Варианты не найдены")
-                            .font(.scaled(size: 15))
-                            .foregroundStyle(Theme.dim)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 24)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
+                        if isPinned, let saved = externalAudio.pinnedRecord(track.id) {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(saved.title.isEmpty ? track.fullTitle : saved.title)
+                                        .font(.scaled(size: 15, weight: .medium))
+                                        .foregroundStyle(Theme.accentText)
+                                        .lineLimit(1)
+                                    let durText = saved.durationMs > 0 ? " · \(timeText(Double(saved.durationMs) / 1000.0))" : ""
+                                    let artistText = saved.artist.isEmpty ? saved.source.displayName : saved.artist
+                                    Text("\(artistText)\(durText)")
+                                        .font(.scaled(size: 13))
+                                        .foregroundStyle(Theme.dim)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                Text(saved.source.shortName)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.accentText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.accentText)
+                            }
+                        } else {
+                            Text(isOffline ? "Офлайн-режим: сохранённого варианта нет" : "Варианты не найдены")
+                                .font(.scaled(size: 15))
+                                .foregroundStyle(Theme.dim)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 24)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
                     } else {
                         ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                             let cand = option.candidate
@@ -1795,12 +1825,18 @@ struct ExternalVariantsSheet: View {
                                 guard resolvingID == nil else { return }
                                 resolvingID = option.id
                                 Task {
-                                    if let hit = await externalAudio.resolveOption(option) {
-                                        Player.shared.applyExternalVariant(hit, for: track)
-                                        dismiss()
-                                    } else {
+                                    guard let hit = await externalAudio.resolveOption(option) else {
                                         resolvingID = nil
                                         Session.shared.show("Этот вариант недоступен")
+                                        return
+                                    }
+                                    do {
+                                        _ = try await externalAudio.savePinnedVariant(for: track, hit: hit)
+                                        Player.shared.applyExternalVariant(hit, for: track)
+                                        dismiss()
+                                    } catch {
+                                        resolvingID = nil
+                                        Session.shared.show("Не удалось сохранить вариант")
                                     }
                                 }
                             } label: {
@@ -1846,22 +1882,28 @@ struct ExternalVariantsSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        guard !loading else { return }
-                        loading = true
-                        Task {
-                            options = await externalAudio.searchAllOptions(track, forceRefresh: true)
-                            loading = false
+                if !isOffline {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            guard !loading else { return }
+                            loading = true
+                            Task {
+                                options = await externalAudio.searchAllOptions(track, forceRefresh: true)
+                                loading = false
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                        .disabled(loading)
                     }
-                    .disabled(loading)
                 }
             }
         }
         .task(id: track.id) {
+            if isOffline {
+                loading = false
+                return
+            }
             if let cached = externalAudio.cachedOptions(track.id) {
                 options = cached
                 loading = false
