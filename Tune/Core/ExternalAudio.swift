@@ -111,6 +111,7 @@ final class ExternalAudio: ObservableObject {
 
     private var positiveCache: [String: ExternalAudioHit] = [:]
     private var pinnedHits: [String: ExternalAudioHit] = [:]
+    private var optionsCache: [String: (options: [ExternalAudioOption], fetchedAt: Date)] = [:]
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
     private var invidiousHostsAt: Date = .distantPast
@@ -139,7 +140,7 @@ final class ExternalAudio: ObservableObject {
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 16
+        config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 28
         return URLSession(configuration: config)
     }()
@@ -168,6 +169,7 @@ final class ExternalAudio: ObservableObject {
     func clearCache() {
         positiveCache.removeAll()
         pinnedHits.removeAll()
+        optionsCache.removeAll()
         negativeCache.removeAll()
         activeSources.removeAll()
     }
@@ -192,6 +194,7 @@ final class ExternalAudio: ObservableObject {
         Storage.save(record, "vk_session.json")
         let file = Storage.support.appendingPathComponent("vk_session.json")
         try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: file.path)
+        optionsCache.removeAll()
         negativeCache.removeAll()
     }
 
@@ -668,7 +671,19 @@ final class ExternalAudio: ObservableObject {
         }
     }
 
-    func searchAllOptions(_ track: Track) async -> [ExternalAudioOption] {
+    func cachedOptions(_ trackID: String) -> [ExternalAudioOption]? {
+        guard let cached = optionsCache[trackID] else { return nil }
+        if Date().timeIntervalSince(cached.fetchedAt) >= Self.hitTTL {
+            optionsCache.removeValue(forKey: trackID)
+            return nil
+        }
+        return cached.options
+    }
+
+    func searchAllOptions(_ track: Track, forceRefresh: Bool = false) async -> [ExternalAudioOption] {
+        if !forceRefresh, let cached = cachedOptions(track.id) {
+            return cached
+        }
         let primaryArtist = track.artistList.first?.name ?? track.artists
         let rawQuery = "\(primaryArtist) \(track.fullTitle)".trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawQuery.isEmpty else { return [] }
@@ -694,7 +709,7 @@ final class ExternalAudio: ObservableObject {
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
                 return .timeout
             }
             var all: [ExternalAudioOption] = []
@@ -733,6 +748,9 @@ final class ExternalAudio: ObservableObject {
             perSource[opt.candidate.source] = count + 1
             result.append(opt)
             if result.count >= 50 { break }
+        }
+        if !result.isEmpty {
+            optionsCache[track.id] = (result, Date())
         }
         return result
     }
