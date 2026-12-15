@@ -451,7 +451,7 @@ final class API {
     }
 
     func playlistTrackIds(uid: String, kinds: [String]) async -> [String: Set<String>] {
-        let cleanKinds = Array(Set(kinds.filter { !$0.isEmpty && !TuneCatalogID.isSyntheticPlaylist($0, owner: uid) }))
+        let cleanKinds = Array(Set(kinds.filter { !$0.isEmpty && !TuneCatalogID.isSyntheticPlaylist($0) }))
         var out: [String: Set<String>] = [:]
         func extractIds(_ obj: JSON) -> Set<String> {
             var ids = Set<String>()
