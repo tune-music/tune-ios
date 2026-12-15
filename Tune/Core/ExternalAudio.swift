@@ -3,6 +3,7 @@ import CommonCrypto
 import Foundation
 
 enum ExternalAudioSource: String, Codable, Hashable, Sendable {
+    case vk
     case mp3uk
     case hitmotop
     case lMusic
@@ -15,6 +16,7 @@ enum ExternalAudioSource: String, Codable, Hashable, Sendable {
 
     var shortName: String {
         switch self {
+        case .vk: return "VK"
         case .mp3uk: return "MP3uk"
         case .hitmotop: return "Hitmotop"
         case .lMusic: return "LMusic"
@@ -29,6 +31,7 @@ enum ExternalAudioSource: String, Codable, Hashable, Sendable {
 
     var displayName: String {
         switch self {
+        case .vk: return "ВКонтакте"
         case .mp3uk: return "MP3uk"
         case .hitmotop: return "Hitmotop"
         case .lMusic: return "LMusic"
@@ -65,15 +68,38 @@ struct ExternalAudioHit: Sendable {
     let fetchedAt: Date
 }
 
-struct StreamProbeResult {
+struct StreamProbeResult: Sendable {
     let ok: Bool
     let supportsRange: Bool
 }
 
-struct SoundCloudTranscoding {
+struct SoundCloudTranscoding: Sendable {
     let url: String
     let isHls: Bool
     let priority: Int
+}
+
+struct ExternalAudioOption: Identifiable, Sendable {
+    let candidate: ExternalAudioCandidate
+    let score: Int
+    var soundCloudTranscodings: [SoundCloudTranscoding] = []
+    var soundCloudAuth: String? = nil
+
+    var id: String { "\(candidate.source.rawValue):\(candidate.id)" }
+}
+
+struct HlsSegment: Sendable {
+    let url: URL
+    var keyURL: URL? = nil
+    var iv: Data? = nil
+    var sequence: Int64 = 0
+}
+
+private struct VkSessionRecord: Codable {
+    var cookie: String
+    var token: String
+    var expiresSec: TimeInterval
+    var userName: String
 }
 
 @MainActor
@@ -81,13 +107,24 @@ final class ExternalAudio: ObservableObject {
     static let shared = ExternalAudio()
 
     @Published private(set) var activeSources: [String: ExternalAudioSource] = [:]
+    @Published private(set) var vkAccountName: String?
 
     private var positiveCache: [String: ExternalAudioHit] = [:]
+    private var pinnedHits: [String: ExternalAudioHit] = [:]
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
     private var invidiousHostsAt: Date = .distantPast
     private var scClientIdTask: Task<String?, Never>?
+    private var vkSession: VkSessionRecord?
+    private var vkRefreshTask: Task<String?, Never>?
 
+    private static let vkAppID = "6287487"
+    private static let vkApiVersion = "5.289"
+    private static let vkHeaders: [String: String] = [
+        "User-Agent": webUA,
+        "Origin": "https://vk.ru",
+        "Referer": "https://vk.ru/",
+    ]
     private static let hitTTL: TimeInterval = 25 * 60
     private static let missTTL: TimeInterval = 60
     private static let scIdTTL: TimeInterval = 24 * 60 * 60
@@ -107,7 +144,18 @@ final class ExternalAudio: ObservableObject {
         return URLSession(configuration: config)
     }()
 
-    private init() {}
+    private init() {
+        if let saved = Storage.load("vk_session.json", as: VkSessionRecord.self),
+           !saved.cookie.isEmpty || !saved.token.isEmpty {
+            vkSession = saved
+            vkAccountName = saved.userName.isEmpty ? "Подключён" : saved.userName
+        }
+    }
+
+    var hasVkSession: Bool {
+        guard let s = vkSession else { return false }
+        return !s.cookie.isEmpty || !s.token.isEmpty
+    }
 
     func clearActive(_ trackID: String? = nil) {
         if let trackID {
@@ -119,8 +167,32 @@ final class ExternalAudio: ObservableObject {
 
     func clearCache() {
         positiveCache.removeAll()
+        pinnedHits.removeAll()
         negativeCache.removeAll()
         activeSources.removeAll()
+    }
+
+    func connectVk(cookie: String) async -> Bool {
+        guard let record = await exchangeVkWebToken(cookie: cookie) else { return false }
+        saveVkSession(record)
+        return true
+    }
+
+    func clearVkSession() {
+        vkSession = nil
+        vkAccountName = nil
+        Storage.remove("vk_session.json")
+        clearCache()
+    }
+
+    private func saveVkSession(_ record: VkSessionRecord) {
+        vkSession = record
+        let display = record.userName.isEmpty ? "Подключён" : record.userName
+        vkAccountName = display
+        Storage.save(record, "vk_session.json")
+        let file = Storage.support.appendingPathComponent("vk_session.json")
+        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: file.path)
+        negativeCache.removeAll()
     }
 
     func setActive(_ trackID: String, source: ExternalAudioSource) {
@@ -142,6 +214,28 @@ final class ExternalAudio: ObservableObject {
         guard let source = savedSource(trackID) else { return nil }
         activeSources[trackID] = source
         return source
+    }
+
+    func pinHit(_ hit: ExternalAudioHit, for trackID: String) {
+        pinnedHits[trackID] = hit
+        positiveCache[trackID] = hit
+        negativeCache.removeValue(forKey: trackID)
+        rememberSource(trackID, source: hit.source)
+    }
+
+    func clearPinnedHit(_ trackID: String) {
+        pinnedHits.removeValue(forKey: trackID)
+        positiveCache.removeValue(forKey: trackID)
+        negativeCache.removeValue(forKey: trackID)
+        clearActive(trackID)
+    }
+
+    func hasPinnedHit(_ trackID: String) -> Bool {
+        pinnedHits[trackID] != nil
+    }
+
+    func activeHitURL(_ trackID: String) -> URL? {
+        (pinnedHits[trackID] ?? positiveCache[trackID])?.url
     }
 
     nonisolated static func unescapeHtml(_ text: String) -> String {
@@ -409,8 +503,46 @@ final class ExternalAudio: ObservableObject {
         return score >= 60 ? score : -1
     }
 
+    nonisolated static func scoreLooseCandidate(track: Track, candidate: ExternalAudioCandidate) -> Int {
+        let strict = scoreCandidate(track: track, candidate: candidate)
+        if strict >= 0 { return strict }
+
+        let baseTrackNorm = {
+            let s = normalizeText(stripParens(track.fullTitle))
+            return s.isEmpty ? normalizeText(track.fullTitle) : s
+        }()
+        let candTitleNorm = normalizeText(candidate.title)
+        let candArtistNorm = normalizeText(candidate.artist)
+        guard !baseTrackNorm.isEmpty, !candTitleNorm.isEmpty else { return -1 }
+
+        let rawTokens = baseTrackNorm.split(separator: " ").map(String.init)
+        let longTokens = rawTokens.filter { $0.count >= 2 }
+        let titleTokens = longTokens.isEmpty ? rawTokens : longTokens
+        guard !titleTokens.isEmpty else { return -1 }
+
+        let candAll = " \(candTitleNorm) \(candArtistNorm) "
+        let matchedTitle = titleTokens.filter { candAll.contains(" \($0) ") }.count
+        guard matchedTitle > 0 else { return -1 }
+
+        var score = (matchedTitle * 30) / titleTokens.count
+        if " \(candTitleNorm) ".contains(" \(baseTrackNorm) ") { score += 12 }
+        let artistMatch = track.artistList.map(\.name).contains { name in
+            let norm = normalizeText(name)
+            guard !norm.isEmpty else { return false }
+            let raw = norm.split(separator: " ").map(String.init)
+            let tokens = norm.count <= 2 ? raw : raw.filter { $0.count > 1 }
+            let check = tokens.isEmpty ? raw : tokens
+            return !check.isEmpty && (candAll.contains(" \(norm) ") || check.allSatisfy { candAll.contains(" \($0) ") })
+        }
+        if artistMatch { score += 15 }
+        return min(max(score, 1), 58)
+    }
+
     func resolve(_ track: Track, exclude: Set<ExternalAudioSource> = []) async -> ExternalAudioHit? {
         let now = Date()
+        if let pinned = pinnedHits[track.id], !exclude.contains(pinned.source) {
+            return pinned
+        }
         if let cached = positiveCache[track.id],
            now.timeIntervalSince(cached.fetchedAt) < Self.hitTTL,
            !exclude.contains(cached.source) {
@@ -481,10 +613,11 @@ final class ExternalAudio: ObservableObject {
     }
 
     private enum ResolveProvider: Sendable {
-        case mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, youtubeMusic, audius, invidious
+        case vk, mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, youtubeMusic, audius, invidious
 
         var source: ExternalAudioSource {
             switch self {
+            case .vk: return .vk
             case .mp3uk: return .mp3uk
             case .hitmotop: return .hitmotop
             case .lMusic: return .lMusic
@@ -505,11 +638,10 @@ final class ExternalAudio: ObservableObject {
         includeTier2: Bool,
         includeSoundCloud: Bool
     ) async -> ExternalAudioHit? {
-        let tier1: [ResolveProvider] = [
-            .mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud,
-        ].filter { provider in
-            (includeSoundCloud || provider != .soundCloud) && !exclude.contains(provider.source)
-        }
+        var tier1List: [ResolveProvider] = [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn]
+        if hasVkSession { tier1List.insert(.vk, at: 0) }
+        if includeSoundCloud { tier1List.append(.soundCloud) }
+        let tier1 = tier1List.filter { !exclude.contains($0.source) }
         if let hit = await raceProviders(tier1, track: track, query: query) {
             return hit
         }
@@ -522,6 +654,7 @@ final class ExternalAudio: ObservableObject {
 
     private func runProvider(_ provider: ResolveProvider, track: Track, query: String) async -> ExternalAudioHit? {
         switch provider {
+        case .vk: return await tryVk(track: track, query: query)
         case .mp3uk: return await tryMp3Uk(track: track, query: query)
         case .hitmotop: return await tryHitmotop(track: track, query: query)
         case .lMusic: return await tryLMusic(track: track, query: query)
@@ -531,6 +664,151 @@ final class ExternalAudio: ObservableObject {
         case .youtubeMusic: return await tryYouTubeMusic(track: track, query: query)
         case .audius: return await tryAudius(track: track, query: query)
         case .invidious: return await tryInvidiousAuto(track: track, query: query)
+        }
+    }
+
+    func searchAllOptions(_ track: Track) async -> [ExternalAudioOption] {
+        let primaryArtist = track.artistList.first?.name ?? track.artists
+        let rawQuery = "\(primaryArtist) \(track.fullTitle)".trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawQuery.isEmpty else { return [] }
+        let stripped = Self.stripParens(track.fullTitle)
+        let searchQuery = (!stripped.isEmpty && stripped != track.fullTitle)
+            ? "\(primaryArtist) \(stripped)".trimmingCharacters(in: .whitespacesAndNewlines)
+            : rawQuery
+
+        var providers: [ResolveProvider] = [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud, .audius, .youtubeMusic]
+        if hasVkSession { providers.insert(.vk, at: 0) }
+        let providerCount = providers.count
+
+        enum SearchBatch: Sendable {
+            case items([ExternalAudioOption])
+            case timeout
+        }
+
+        let collected = await withTaskGroup(of: SearchBatch.self) { group -> [ExternalAudioOption] in
+            for provider in providers {
+                group.addTask {
+                    let opts = await self.fetchProviderOptions(provider, track: track, rawQuery: rawQuery, searchQuery: searchQuery)
+                    return .items(opts)
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                return .timeout
+            }
+            var all: [ExternalAudioOption] = []
+            var finished = 0
+            for await batch in group {
+                switch batch {
+                case .items(let opts):
+                    all.append(contentsOf: opts)
+                    finished += 1
+                    if finished >= providerCount {
+                        group.cancelAll()
+                        return all
+                    }
+                case .timeout:
+                    group.cancelAll()
+                    return all
+                }
+            }
+            return all
+        }
+
+        let sorted = collected.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            let diffA = (track.durationMs > 0 && a.candidate.durationMs > 0) ? abs(track.durationMs - a.candidate.durationMs) : Int.max
+            let diffB = (track.durationMs > 0 && b.candidate.durationMs > 0) ? abs(track.durationMs - b.candidate.durationMs) : Int.max
+            return diffA < diffB
+        }
+
+        var seen: Set<String> = []
+        var perSource: [ExternalAudioSource: Int] = [:]
+        var result: [ExternalAudioOption] = []
+        for opt in sorted {
+            guard seen.insert(opt.id).inserted else { continue }
+            let count = perSource[opt.candidate.source] ?? 0
+            guard count < 8 else { continue }
+            perSource[opt.candidate.source] = count + 1
+            result.append(opt)
+            if result.count >= 50 { break }
+        }
+        return result
+    }
+
+    private func fetchProviderOptions(
+        _ provider: ResolveProvider,
+        track: Track,
+        rawQuery: String,
+        searchQuery: String
+    ) async -> [ExternalAudioOption] {
+        switch provider {
+        case .vk:
+            var cands = await searchVkCandidates(query: rawQuery)
+            if cands.isEmpty, searchQuery != rawQuery {
+                cands = await searchVkCandidates(query: searchQuery)
+            }
+            return cands.compactMap { wrapLoose($0, track: track) }
+        case .mp3uk:
+            return await searchMp3UkCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .hitmotop:
+            return await searchHitmotopCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .lMusic:
+            return await searchLMusicCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .mp3pm:
+            return await searchMp3PmCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .jioSaavn:
+            return await searchJioSaavnCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .audius:
+            return await searchAudiusCandidates(query: rawQuery).compactMap { wrapLoose($0, track: track) }
+        case .soundCloud:
+            return await searchSoundCloudItems(query: searchQuery).compactMap { item in
+                let score = Self.scoreLooseCandidate(track: track, candidate: item.candidate)
+                guard score >= 0 else { return nil }
+                return ExternalAudioOption(
+                    candidate: item.candidate,
+                    score: score,
+                    soundCloudTranscodings: item.transcodings,
+                    soundCloudAuth: item.trackAuth
+                )
+            }
+        case .youtubeMusic:
+            var cands = await searchYouTubeMusic(query: rawQuery, withSongsFilter: true)
+            if cands.isEmpty {
+                cands = await searchYouTubeMusic(query: rawQuery, withSongsFilter: false)
+            }
+            return cands.compactMap { wrapLoose($0, track: track) }
+        case .invidious:
+            return []
+        }
+    }
+
+    private func wrapLoose(_ candidate: ExternalAudioCandidate, track: Track) -> ExternalAudioOption? {
+        let score = Self.scoreLooseCandidate(track: track, candidate: candidate)
+        return score >= 0 ? ExternalAudioOption(candidate: candidate, score: score) : nil
+    }
+
+    func resolveOption(_ option: ExternalAudioOption) async -> ExternalAudioHit? {
+        let cand = option.candidate
+        switch cand.source {
+        case .vk:
+            return await resolveVkHit(cand)
+        case .mp3uk, .hitmotop, .lMusic, .mp3pm, .audius:
+            return await probeCandidateHit(cand)
+        case .jioSaavn:
+            return await resolveJioSaavnHit(cand)
+        case .soundCloud:
+            guard let clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
+            return await resolveSoundCloudItem(
+                candidate: cand,
+                transcodings: option.soundCloudTranscodings,
+                trackAuth: option.soundCloudAuth,
+                clientId: clientId
+            )
+        case .youtubeMusic:
+            return await resolveYouTubePlayer(cand)
+        case .invidious:
+            return nil
         }
     }
 
@@ -563,6 +841,165 @@ final class ExternalAudio: ObservableObject {
         return url
     }
 
+    nonisolated private static func parseHexIv(_ hex: String) -> Data? {
+        let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 32 else { return nil }
+        let padded = String(repeating: "0", count: 32 - clean.count) + clean
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(16)
+        var idx = padded.startIndex
+        while idx < padded.endIndex {
+            let next = padded.index(idx, offsetBy: 2)
+            guard let value = UInt8(padded[idx..<next], radix: 16) else { return nil }
+            bytes.append(value)
+            idx = next
+        }
+        return Data(bytes)
+    }
+
+    nonisolated static func hlsSequenceIv(_ sequence: Int64) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        var v = UInt64(bitPattern: sequence)
+        for i in stride(from: 15, through: 8, by: -1) {
+            bytes[i] = UInt8(v & 0xff)
+            v >>= 8
+        }
+        return Data(bytes)
+    }
+
+    nonisolated static func decryptAes128Cbc(_ data: Data, key: Data, iv: Data) -> Data? {
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { return nil }
+        guard !data.isEmpty else { return Data() }
+        var outBytes = [UInt8](repeating: 0, count: data.count + kCCBlockSizeAES128)
+        let outCapacity = outBytes.count
+        var outMoved = 0
+        let status = data.withUnsafeBytes { dataPtr in
+            key.withUnsafeBytes { keyPtr in
+                iv.withUnsafeBytes { ivPtr in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        keyPtr.baseAddress,
+                        key.count,
+                        ivPtr.baseAddress,
+                        dataPtr.baseAddress,
+                        data.count,
+                        &outBytes,
+                        outCapacity,
+                        &outMoved
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return Data(outBytes.prefix(outMoved))
+    }
+
+    nonisolated static func isMpegTsPacketStream(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard raw.count >= 188 else { return false }
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return bytes[0] == 0x47 && (raw.count < 376 || bytes[188] == 0x47)
+        }
+    }
+
+    nonisolated static func extractMpegTsAudio(_ data: Data, audioPid: inout Int) -> Data {
+        var out = Data()
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var pos = 0
+            while pos + 188 <= count {
+                if bytes[pos] != 0x47 {
+                    pos += 1
+                    continue
+                }
+                let b1 = Int(bytes[pos + 1])
+                let b2 = Int(bytes[pos + 2])
+                let b3 = Int(bytes[pos + 3])
+                let pusi = (b1 & 0x40) != 0
+                let pid = ((b1 & 0x1f) << 8) | b2
+                let afc = (b3 & 0x30) >> 4
+                let packetEnd = pos + 188
+                pos += 188
+                if (afc & 1) == 0 { continue }
+                var offset = pos - 188 + 4
+                if (afc & 2) != 0 {
+                    offset += 1 + Int(bytes[offset])
+                }
+                if offset >= packetEnd || pid == 0 || pid == 0x1fff { continue }
+                if pusi, offset + 9 <= packetEnd,
+                   bytes[offset] == 0, bytes[offset + 1] == 0, bytes[offset + 2] == 1 {
+                    let streamId = Int(bytes[offset + 3])
+                    if (0xc0...0xdf).contains(streamId) {
+                        audioPid = pid
+                        let pesHeaderLen = 9 + Int(bytes[offset + 8])
+                        let payloadStart = offset + pesHeaderLen
+                        if payloadStart < packetEnd {
+                            out.append(bytes.baseAddress!.advanced(by: payloadStart), count: packetEnd - payloadStart)
+                        }
+                    }
+                } else if !pusi, audioPid == pid {
+                    out.append(bytes.baseAddress!.advanced(by: offset), count: packetEnd - offset)
+                }
+            }
+        }
+        return out
+    }
+
+    nonisolated static func parseHlsSegments(_ m3u8: String, baseURL: URL) -> [HlsSegment] {
+        let lines = m3u8.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var segments: [HlsSegment] = []
+        for line in lines where line.hasPrefix("#EXT-X-MAP") {
+            let uriStr = firstMatch(#"URI="([^"]+)""#, in: line) ?? firstMatch(#"URI=([^,\s]+)"#, in: line)
+            if let uriStr, let mapURL = resolveHttpsURL(uriStr, baseURL: baseURL) {
+                segments.append(HlsSegment(url: mapURL))
+            }
+            break
+        }
+        var seq: Int64 = 0
+        var currentKeyURL: URL?
+        var currentIv: Data?
+        for line in lines {
+            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                let raw = line.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? ""
+                seq = Int64(raw.trimmingCharacters(in: .whitespaces)) ?? seq
+                continue
+            }
+            if line.hasPrefix("#EXT-X-KEY") {
+                let method = (firstMatch(#"METHOD=([A-Za-z0-9-]+)"#, in: line) ?? "NONE").uppercased()
+                if method == "NONE" {
+                    currentKeyURL = nil
+                    currentIv = nil
+                } else if method == "AES-128" {
+                    guard let rawKeyURI = firstMatch(#"URI="([^"]+)""#, in: line),
+                          let resolvedKey = resolveHttpsURL(rawKeyURI, baseURL: baseURL) else {
+                        return []
+                    }
+                    currentKeyURL = resolvedKey
+                    if let rawIv = firstMatch(#"IV=0[xX]([0-9a-fA-F]+)"#, in: line) {
+                        guard let parsedIv = parseHexIv(rawIv) else { return [] }
+                        currentIv = parsedIv
+                    } else {
+                        currentIv = nil
+                    }
+                } else {
+                    return []
+                }
+                continue
+            }
+            if line.hasPrefix("#") { continue }
+            if let segURL = resolveHttpsURL(line, baseURL: baseURL) {
+                segments.append(HlsSegment(url: segURL, keyURL: currentKeyURL, iv: currentIv, sequence: seq))
+                seq += 1
+            }
+        }
+        return segments
+    }
+
     nonisolated static func parseHlsStreamURLs(_ m3u8: String, baseURL: URL) -> [URL] {
         let lines = m3u8.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -570,20 +1007,7 @@ final class ExternalAudio: ObservableObject {
         if lines.contains(where: { $0.hasPrefix("#EXT-X-KEY") && !$0.uppercased().contains("METHOD=NONE") }) {
             return []
         }
-        var urls: [URL] = []
-        for line in lines where line.hasPrefix("#EXT-X-MAP") {
-            let uriStr = firstMatch(#"URI="([^"]+)""#, in: line) ?? firstMatch(#"URI=([^,\s]+)"#, in: line)
-            if let uriStr, let mapURL = resolveHttpsURL(uriStr, baseURL: baseURL) {
-                urls.append(mapURL)
-            }
-            break
-        }
-        for line in lines where !line.hasPrefix("#") {
-            if let segURL = resolveHttpsURL(line, baseURL: baseURL) {
-                urls.append(segURL)
-            }
-        }
-        return urls
+        return parseHlsSegments(m3u8, baseURL: baseURL).map(\.url)
     }
 
     nonisolated static func selectSoundCloudTranscodings(_ item: JSON) -> [SoundCloudTranscoding] {
@@ -621,8 +1045,17 @@ final class ExternalAudio: ObservableObject {
         guard let playlist = await getText(m3u8URL.absoluteString, headers: headers, maxBytes: 1024 * 1024) else {
             throw APIError.server("Не удалось загрузить поток")
         }
-        let segments = Self.parseHlsStreamURLs(playlist, baseURL: m3u8URL)
+        let segments = Self.parseHlsSegments(playlist, baseURL: m3u8URL)
         guard !segments.isEmpty else { throw APIError.server("Пустой аудиопоток") }
+
+        var keys: [URL: Data] = [:]
+        for seg in segments {
+            guard let keyURL = seg.keyURL, keys[keyURL] == nil else { continue }
+            guard let keyData = await getData(keyURL, headers: headers, maxBytes: 1024), keyData.count == 16 else {
+                throw APIError.server("Не удалось загрузить ключ потока")
+            }
+            keys[keyURL] = keyData
+        }
 
         let temp = Storage.stream.appendingPathComponent(".\(UUID().uuidString).part")
         FileManager.default.createFile(atPath: temp.path, contents: nil)
@@ -630,22 +1063,32 @@ final class ExternalAudio: ObservableObject {
         let handle = try FileHandle(forWritingTo: temp)
         defer { try? handle.close() }
 
+        let keyMap = keys
+        var audioPid = -1
         var offset = 0
         while offset < segments.count {
             let batchEnd = min(offset + 6, segments.count)
             let batch = Array(offset..<batchEnd)
             let chunks = try await withThrowingTaskGroup(of: (Int, Data).self) { group -> [(Int, Data)] in
                 for idx in batch {
-                    let segmentURL = segments[idx]
+                    let seg = segments[idx]
+                    let key = seg.keyURL.flatMap { keyMap[$0] }
                     group.addTask {
-                        var req = URLRequest(url: segmentURL)
+                        var req = URLRequest(url: seg.url)
                         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-                        let (data, response) = try await self.session.data(for: req)
+                        let (raw, response) = try await self.session.data(for: req)
                         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                         guard (200..<300).contains(code) else {
                             throw APIError.server("Ошибка загрузки потока")
                         }
-                        return (idx, data)
+                        if let key {
+                            let iv = seg.iv ?? Self.hlsSequenceIv(seg.sequence)
+                            guard let plain = Self.decryptAes128Cbc(raw, key: key, iv: iv) else {
+                                throw APIError.server("Не удалось расшифровать поток")
+                            }
+                            return (idx, plain)
+                        }
+                        return (idx, raw)
                     }
                 }
                 var collected: [(Int, Data)] = []
@@ -655,8 +1098,13 @@ final class ExternalAudio: ObservableObject {
                 }
                 return collected.sorted { $0.0 < $1.0 }
             }
-            for (_, data) in chunks {
-                try handle.write(contentsOf: data)
+            for (_, chunk) in chunks {
+                if Self.isMpegTsPacketStream(chunk) {
+                    let audio = Self.extractMpegTsAudio(chunk, audioPid: &audioPid)
+                    if !audio.isEmpty { try handle.write(contentsOf: audio) }
+                } else {
+                    try handle.write(contentsOf: chunk)
+                }
             }
             offset = batchEnd
         }
@@ -708,84 +1156,264 @@ final class ExternalAudio: ObservableObject {
         .map(\.0)
     }
 
+    private func probeCandidateHit(_ candidate: ExternalAudioCandidate) async -> ExternalAudioHit? {
+        guard let urlStr = candidate.streamURL, let url = URL(string: urlStr) else { return nil }
+        let probe = await probeStream(url, headers: candidate.headers)
+        guard probe.ok else { return nil }
+        return ExternalAudioHit(
+            source: candidate.source,
+            url: url,
+            headers: candidate.headers,
+            title: candidate.title,
+            artist: candidate.artist,
+            durationMs: candidate.durationMs,
+            isHls: false,
+            supportsRange: probe.supportsRange,
+            fetchedAt: Date()
+        )
+    }
+
     private func probeRankedCandidates(
         track: Track,
-        candidates: [ExternalAudioCandidate],
-        headers: [String: String],
-        source: ExternalAudioSource
+        candidates: [ExternalAudioCandidate]
     ) async -> ExternalAudioHit? {
         for candidate in rank(candidates, for: track).prefix(2) {
-            guard let urlStr = candidate.streamURL, let url = URL(string: urlStr) else { continue }
-            let probe = await probeStream(url, headers: headers)
-            if probe.ok {
-                return ExternalAudioHit(
-                    source: source,
-                    url: url,
-                    headers: headers,
-                    title: candidate.title,
-                    artist: candidate.artist,
-                    durationMs: candidate.durationMs,
-                    isHls: false,
-                    supportsRange: probe.supportsRange,
-                    fetchedAt: Date()
-                )
-            }
+            if let hit = await probeCandidateHit(candidate) { return hit }
         }
         return nil
     }
 
-    private func tryMp3Uk(track: Track, query: String) async -> ExternalAudioHit? {
+    private func exchangeVkWebToken(cookie: String) async -> VkSessionRecord? {
+        let clean = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let url = URL(string: "https://login.vk.ru/?act=web_token") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = "version=1&app_id=\(Self.vkAppID)".data(using: .utf8)
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(clean, forHTTPHeaderField: "Cookie")
+        for (k, v) in Self.vkHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        let json = JSON.parse(data)
+        let dataObj = json["data"]
+        guard let token = dataObj["access_token"].string, !token.isEmpty else { return nil }
+        let expiresSec = dataObj["expires"].double ?? 0
+        var userName = ""
+        if let userJSON = await callVkMethod("users.get", token: token, params: [:]),
+           let user = userJSON["response"].array.first {
+            let first = user["first_name"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let last = user["last_name"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            userName = [first, last].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        return VkSessionRecord(cookie: clean, token: token, expiresSec: expiresSec, userName: userName)
+    }
+
+    private func vkAccessToken(forceRefresh: Bool) async -> String? {
+        guard let current = vkSession else { return nil }
+        let nowSec = Date().timeIntervalSince1970
+        if !forceRefresh, !current.token.isEmpty, current.expiresSec == 0 || nowSec < current.expiresSec - 300 {
+            return current.token
+        }
+        if !forceRefresh, let inFlight = vkRefreshTask {
+            return await inFlight.value
+        }
+        guard !current.cookie.isEmpty else { return nil }
+        let cookie = current.cookie
+        let task = Task<String?, Never> { @MainActor in
+            guard let refreshed = await self.exchangeVkWebToken(cookie: cookie) else { return nil }
+            self.saveVkSession(refreshed)
+            return refreshed.token
+        }
+        vkRefreshTask = task
+        let value = await task.value
+        vkRefreshTask = nil
+        return value
+    }
+
+    private func callVkMethod(_ method: String, token: String, params: [String: String]) async -> JSON? {
+        guard let url = URL(string: "https://web.api.vk.ru/method/\(method)?v=\(Self.vkApiVersion)&client_id=\(Self.vkAppID)") else { return nil }
+        var form: [String: String] = [
+            "access_token": token,
+            "v": Self.vkApiVersion,
+            "client_id": Self.vkAppID,
+            "lang": "ru",
+        ]
+        for (k, v) in params { form[k] = v }
+        let bodyStr = form.map { "\(encode($0.key))=\(encode($0.value))" }.joined(separator: "&")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = bodyStr.data(using: .utf8)
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        for (k, v) in Self.vkHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        let parsed = JSON.parse(data)
+        return parsed.exists ? parsed : nil
+    }
+
+    private func searchVkCandidates(query: String) async -> [ExternalAudioCandidate] {
+        guard var token = await vkAccessToken(forceRefresh: false) else { return [] }
+        guard var root = await callVkMethod("audio.search", token: token, params: ["q": query, "count": "25"]) else { return [] }
+        if root["error"]["error_code"].int == 5 {
+            guard let refreshed = await vkAccessToken(forceRefresh: true),
+                  let retried = await callVkMethod("audio.search", token: refreshed, params: ["q": query, "count": "25"]) else { return [] }
+            token = refreshed
+            root = retried
+        }
+        _ = token
+        return root["response"]["items"].array.compactMap { item in
+            if (item["content_restricted"].int ?? 0) > 0 { return nil }
+            guard let rawURL = item["url"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  rawURL.hasPrefix("https://"),
+                  let title = item["title"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            let artist = item["artist"].string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let durationMs = max(0, (item["duration"].int ?? 0) * 1000)
+            let ownerId = item["owner_id"].idText ?? ""
+            let audioId = item["id"].idText ?? ""
+            let id = (!ownerId.isEmpty && !audioId.isEmpty) ? "\(ownerId)_\(audioId)" : rawURL
+            return ExternalAudioCandidate(
+                id: id,
+                title: title,
+                artist: artist,
+                durationMs: durationMs,
+                source: .vk,
+                streamURL: rawURL,
+                headers: Self.vkHeaders,
+                isHls: rawURL.lowercased().contains(".m3u8")
+            )
+        }
+    }
+
+    private func resolveVkHit(_ candidate: ExternalAudioCandidate) async -> ExternalAudioHit? {
+        guard let urlStr = candidate.streamURL, let url = URL(string: urlStr) else { return nil }
+        let headers = candidate.headers.isEmpty ? Self.vkHeaders : candidate.headers
+        if candidate.isHls {
+            guard let m3u8 = await getText(urlStr, headers: headers, maxBytes: 1024 * 1024),
+                  let first = Self.parseHlsSegments(m3u8, baseURL: url).first else { return nil }
+            if let keyURL = first.keyURL {
+                guard let keyData = await getData(keyURL, headers: headers, maxBytes: 1024),
+                      keyData.count == 16 else { return nil }
+            }
+            let probe = await probeStream(first.url, headers: headers)
+            guard probe.ok else { return nil }
+            return ExternalAudioHit(
+                source: .vk,
+                url: url,
+                headers: headers,
+                title: candidate.title,
+                artist: candidate.artist,
+                durationMs: candidate.durationMs,
+                isHls: true,
+                supportsRange: true,
+                fetchedAt: Date()
+            )
+        }
+        let probe = await probeStream(url, headers: headers)
+        guard probe.ok else { return nil }
+        return ExternalAudioHit(
+            source: .vk,
+            url: url,
+            headers: headers,
+            title: candidate.title,
+            artist: candidate.artist,
+            durationMs: candidate.durationMs,
+            isHls: false,
+            supportsRange: probe.supportsRange,
+            fetchedAt: Date()
+        )
+    }
+
+    private func tryVk(track: Track, query: String) async -> ExternalAudioHit? {
+        let candidates = await searchVkCandidates(query: query)
+        for candidate in rank(candidates, for: track).prefix(2) {
+            if let hit = await resolveVkHit(candidate) { return hit }
+        }
+        return nil
+    }
+
+    private func searchMp3UkCandidates(query: String) async -> [ExternalAudioCandidate] {
         let (_, html, finalURL) = await getTextWithFinalURL(
             "https://mp3uk.net/search?q=\(encodePlus(query))",
             headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
             maxBytes: 1024 * 1024
         )
-        guard let html, let baseURL = finalURL else { return nil }
-        let candidates = Self.parseMp3UkHtml(html, baseURL: baseURL)
+        guard let html, let baseURL = finalURL else { return [] }
         let headers = ["User-Agent": Self.webUA, "Referer": baseURL.absoluteString]
-        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .mp3uk)
+        return Self.parseMp3UkHtml(html, baseURL: baseURL).map {
+            var copy = $0
+            copy.headers = headers
+            return copy
+        }
     }
 
-    private func tryHitmotop(track: Track, query: String) async -> ExternalAudioHit? {
+    private func tryMp3Uk(track: Track, query: String) async -> ExternalAudioHit? {
+        await probeRankedCandidates(track: track, candidates: await searchMp3UkCandidates(query: query))
+    }
+
+    private func searchHitmotopCandidates(query: String) async -> [ExternalAudioCandidate] {
         guard let html = await getText(
             "https://rus.hitmotop.com/search?q=\(encodePlus(query))",
             headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
             maxBytes: 1024 * 1024
-        ) else { return nil }
-        let candidates = Self.parseHitmotopHtml(html)
+        ) else { return [] }
         let headers = ["User-Agent": Self.webUA, "Referer": "https://rus.hitmotop.com/"]
-        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .hitmotop)
+        return Self.parseHitmotopHtml(html).map {
+            var copy = $0
+            copy.headers = headers
+            return copy
+        }
     }
 
-    private func tryLMusic(track: Track, query: String) async -> ExternalAudioHit? {
+    private func tryHitmotop(track: Track, query: String) async -> ExternalAudioHit? {
+        await probeRankedCandidates(track: track, candidates: await searchHitmotopCandidates(query: query))
+    }
+
+    private func searchLMusicCandidates(query: String) async -> [ExternalAudioCandidate] {
         let headers = ["User-Agent": Self.webUA, "Referer": "https://lmusic.kz/"]
         guard let html = await getText(
             "https://lmusic.kz/search?q=\(encodePlus(query))",
             headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
             maxBytes: 1024 * 1024
-        ) else { return nil }
-        let candidates = Self.parseLMusicHtml(html)
-        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .lMusic)
+        ) else { return [] }
+        return Self.parseLMusicHtml(html).map {
+            var copy = $0
+            copy.headers = headers
+            return copy
+        }
     }
 
-    private func tryMp3Pm(track: Track, query: String) async -> ExternalAudioHit? {
+    private func tryLMusic(track: Track, query: String) async -> ExternalAudioHit? {
+        await probeRankedCandidates(track: track, candidates: await searchLMusicCandidates(query: query))
+    }
+
+    private func searchMp3PmCandidates(query: String) async -> [ExternalAudioCandidate] {
         let headers = ["User-Agent": Self.webUA, "Referer": "https://mp3.pm/"]
         guard let html = await getText(
             "https://mp3.pm/s/f/\(encodePlus(query.lowercased()))/",
             headers: ["User-Agent": Self.webUA, "Accept-Language": "ru-RU,ru;q=0.9"],
             maxBytes: 1024 * 1024
-        ) else { return nil }
-        let candidates = Self.parseMp3PmHtml(html)
-        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .mp3pm)
+        ) else { return [] }
+        return Self.parseMp3PmHtml(html).map {
+            var copy = $0
+            copy.headers = headers
+            return copy
+        }
     }
 
-    private func tryAudius(track: Track, query: String) async -> ExternalAudioHit? {
+    private func tryMp3Pm(track: Track, query: String) async -> ExternalAudioHit? {
+        await probeRankedCandidates(track: track, candidates: await searchMp3PmCandidates(query: query))
+    }
+
+    private func searchAudiusCandidates(query: String) async -> [ExternalAudioCandidate] {
         let headers = ["User-Agent": Self.webUA]
         guard let json = await getJSON(
             "https://api.audius.co/v1/tracks/search?query=\(encode(query))",
             headers: headers
-        ), json.isObject else { return nil }
-        let candidates: [ExternalAudioCandidate] = json["data"].array.compactMap { item in
+        ), json.isObject else { return [] }
+        return json["data"].array.compactMap { item in
             guard let id = item["id"].idText, !id.isEmpty,
                   let title = item["title"].string?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty else { return nil }
@@ -799,22 +1427,26 @@ final class ExternalAudio: ObservableObject {
                 artist: artist,
                 durationMs: durationMs,
                 source: .audius,
-                streamURL: "https://api.audius.co/v1/tracks/\(encode(id))/stream"
+                streamURL: "https://api.audius.co/v1/tracks/\(encode(id))/stream",
+                headers: headers
             )
         }
-        return await probeRankedCandidates(track: track, candidates: candidates, headers: headers, source: .audius)
     }
 
-    private func tryJioSaavn(track: Track, query: String) async -> ExternalAudioHit? {
+    private func tryAudius(track: Track, query: String) async -> ExternalAudioHit? {
+        await probeRankedCandidates(track: track, candidates: await searchAudiusCandidates(query: query))
+    }
+
+    private func searchJioSaavnCandidates(query: String) async -> [ExternalAudioCandidate] {
         let headers = ["User-Agent": Self.webUA]
         guard let json = await getJSON(
             "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=\(encode(query))&p=1&n=10",
             headers: headers
-        ), json.isObject else { return nil }
+        ), json.isObject else { return [] }
 
         let results = json["results"].array
-        guard !results.isEmpty else { return nil }
-        let candidates: [ExternalAudioCandidate] = results.compactMap { item in
+        guard !results.isEmpty else { return [] }
+        return results.compactMap { item in
             guard let id = item["id"].idText,
                   let rawTitle = item["title"].string else { return nil }
             let title = Self.unescapeHtml(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -830,27 +1462,117 @@ final class ExternalAudio: ObservableObject {
             let durationMs = max(0, durSec * 1000)
             guard let encrypted = info["encrypted_media_url"].string, !encrypted.isEmpty else { return nil }
             return ExternalAudioCandidate(id: id, title: title, artist: artist, durationMs: durationMs,
-                                          source: .jioSaavn, streamURL: encrypted)
+                                          source: .jioSaavn, streamURL: encrypted, headers: headers)
         }
+    }
 
-        for candidate in rank(candidates, for: track).prefix(2) {
-            guard let encrypted = candidate.streamURL,
-                  let rawURL = Self.decryptJioSaavnUrl(encrypted) else { continue }
-            var variants: [String] = []
-            for candidateStr in [
-                rawURL.replacingOccurrences(of: "_96.mp4", with: "_320.mp4"),
-                rawURL.replacingOccurrences(of: "_96.mp4", with: "_160.mp4"),
-                rawURL,
-            ] {
-                if !variants.contains(candidateStr) { variants.append(candidateStr) }
+    private func resolveJioSaavnHit(_ candidate: ExternalAudioCandidate) async -> ExternalAudioHit? {
+        guard let encrypted = candidate.streamURL,
+              let rawURL = Self.decryptJioSaavnUrl(encrypted) else { return nil }
+        let headers = candidate.headers.isEmpty ? ["User-Agent": Self.webUA] : candidate.headers
+        var variants: [String] = []
+        for candidateStr in [
+            rawURL.replacingOccurrences(of: "_96.mp4", with: "_320.mp4"),
+            rawURL.replacingOccurrences(of: "_96.mp4", with: "_160.mp4"),
+            rawURL,
+        ] {
+            if !variants.contains(candidateStr) { variants.append(candidateStr) }
+        }
+        for urlStr in variants {
+            guard let url = URL(string: urlStr) else { continue }
+            let probe = await probeStream(url, headers: headers)
+            if probe.ok {
+                return ExternalAudioHit(
+                    source: .jioSaavn,
+                    url: url,
+                    headers: headers,
+                    title: candidate.title,
+                    artist: candidate.artist,
+                    durationMs: candidate.durationMs,
+                    isHls: false,
+                    supportsRange: probe.supportsRange,
+                    fetchedAt: Date()
+                )
             }
-            for urlStr in variants {
-                guard let url = URL(string: urlStr) else { continue }
-                let probe = await probeStream(url, headers: headers)
+        }
+        return nil
+    }
+
+    private func tryJioSaavn(track: Track, query: String) async -> ExternalAudioHit? {
+        let candidates = await searchJioSaavnCandidates(query: query)
+        for candidate in rank(candidates, for: track).prefix(2) {
+            if let hit = await resolveJioSaavnHit(candidate) { return hit }
+        }
+        return nil
+    }
+
+    private func searchSoundCloudItems(query: String) async -> [(candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?)] {
+        guard var clientId = await soundCloudClientId(forceRefresh: false) else { return [] }
+        let headers = ["User-Agent": Self.webUA]
+        var (status, search) = await getJSONWithStatus(
+            "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
+            headers: headers
+        )
+        if status == 401 || status == 403 {
+            guard let refreshed = await soundCloudClientId(forceRefresh: true) else { return [] }
+            clientId = refreshed
+            (_, search) = await getJSONWithStatus(
+                "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
+                headers: headers
+            )
+        }
+        guard let collection = search?["collection"].array, !collection.isEmpty else { return [] }
+        return collection.compactMap { item in
+            if item["policy"].string == "SNIP" { return nil }
+            guard let id = item["id"].idText, let title = item["title"].string else { return nil }
+            let artist = item["user"]["username"].string ?? ""
+            let durationMs = max(0, item["duration"].int ?? 0)
+            let transcodings = Self.selectSoundCloudTranscodings(item)
+            guard let first = transcodings.first else { return nil }
+            let candidate = ExternalAudioCandidate(id: id, title: title, artist: artist, durationMs: durationMs,
+                                                   source: .soundCloud, streamURL: first.url, isHls: first.isHls)
+            return (candidate, transcodings, item["track_authorization"].string)
+        }
+    }
+
+    private func resolveSoundCloudItem(
+        candidate: ExternalAudioCandidate,
+        transcodings: [SoundCloudTranscoding],
+        trackAuth: String?,
+        clientId: String
+    ) async -> ExternalAudioHit? {
+        let headers = ["User-Agent": Self.webUA]
+        let authSuffix = (trackAuth.map { !$0.isEmpty } == true) ? "&track_authorization=\(encode(trackAuth!))" : ""
+        for transcoding in transcodings {
+            let sep = transcoding.url.contains("?") ? "&" : "?"
+            guard let resolved = await getJSON("\(transcoding.url)\(sep)client_id=\(clientId)\(authSuffix)", headers: headers),
+                  let streamStr = resolved["url"].string,
+                  streamStr.hasPrefix("https://"),
+                  let streamURL = URL(string: streamStr) else { continue }
+
+            if transcoding.isHls {
+                guard let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024),
+                      let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).first else { continue }
+                let probe = await probeStream(probeURL, headers: headers)
                 if probe.ok {
                     return ExternalAudioHit(
-                        source: .jioSaavn,
-                        url: url,
+                        source: .soundCloud,
+                        url: streamURL,
+                        headers: headers,
+                        title: candidate.title,
+                        artist: candidate.artist,
+                        durationMs: candidate.durationMs,
+                        isHls: true,
+                        supportsRange: true,
+                        fetchedAt: Date()
+                    )
+                }
+            } else {
+                let probe = await probeStream(streamURL, headers: headers)
+                if probe.ok {
+                    return ExternalAudioHit(
+                        source: .soundCloud,
+                        url: streamURL,
                         headers: headers,
                         title: candidate.title,
                         artist: candidate.artist,
@@ -881,84 +1603,23 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func trySoundCloudQuery(track: Track, query: String) async -> ExternalAudioHit? {
-        guard var clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
-        let headers = ["User-Agent": Self.webUA]
-        var (status, search) = await getJSONWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
-            headers: headers
-        )
-        if status == 401 || status == 403 {
-            guard let refreshed = await soundCloudClientId(forceRefresh: true) else { return nil }
-            clientId = refreshed
-            (_, search) = await getJSONWithStatus(
-                "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
-                headers: headers
-            )
-        }
-        guard let collection = search?["collection"].array, !collection.isEmpty else { return nil }
-        let scored = collection.compactMap { item -> (candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?, score: Int)? in
-            if item["policy"].string == "SNIP" { return nil }
-            guard let id = item["id"].idText, let title = item["title"].string else { return nil }
-            let artist = item["user"]["username"].string ?? ""
-            let durationMs = max(0, item["duration"].int ?? 0)
-            if track.durationMs > 60_000 && durationMs > 0 && durationMs < 40_000 { return nil }
-            let transcodings = Self.selectSoundCloudTranscodings(item)
-            guard let first = transcodings.first else { return nil }
-            let candidate = ExternalAudioCandidate(id: id, title: title, artist: artist, durationMs: durationMs,
-                                                   source: .soundCloud, streamURL: first.url, isHls: first.isHls)
-            let score = Self.scoreCandidate(track: track, candidate: candidate)
-            return score >= 0 ? (candidate, transcodings, item["track_authorization"].string, score) : nil
+        let items = await searchSoundCloudItems(query: query)
+        guard !items.isEmpty, let clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
+        let scored = items.compactMap { entry -> (candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?, score: Int)? in
+            if track.durationMs > 60_000 && entry.candidate.durationMs > 0 && entry.candidate.durationMs < 40_000 { return nil }
+            let score = Self.scoreCandidate(track: track, candidate: entry.candidate)
+            return score >= 0 ? (entry.candidate, entry.transcodings, entry.trackAuth, score) : nil
         }
         .sorted { $0.score > $1.score }
 
         for entry in scored.prefix(3) {
-            let candidate = entry.candidate
-            let authSuffix: String
-            if let auth = entry.trackAuth, !auth.isEmpty {
-                authSuffix = "&track_authorization=\(encode(auth))"
-            } else {
-                authSuffix = ""
-            }
-            for transcoding in entry.transcodings {
-                let sep = transcoding.url.contains("?") ? "&" : "?"
-                guard let resolved = await getJSON("\(transcoding.url)\(sep)client_id=\(clientId)\(authSuffix)", headers: headers),
-                      let streamStr = resolved["url"].string,
-                      streamStr.hasPrefix("https://"),
-                      let streamURL = URL(string: streamStr) else { continue }
-
-                if transcoding.isHls {
-                    guard let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024),
-                          let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).first else { continue }
-                    let probe = await probeStream(probeURL, headers: headers)
-                    if probe.ok {
-                        return ExternalAudioHit(
-                            source: .soundCloud,
-                            url: streamURL,
-                            headers: headers,
-                            title: candidate.title,
-                            artist: candidate.artist,
-                            durationMs: candidate.durationMs,
-                            isHls: true,
-                            supportsRange: true,
-                            fetchedAt: Date()
-                        )
-                    }
-                } else {
-                    let probe = await probeStream(streamURL, headers: headers)
-                    if probe.ok {
-                        return ExternalAudioHit(
-                            source: .soundCloud,
-                            url: streamURL,
-                            headers: headers,
-                            title: candidate.title,
-                            artist: candidate.artist,
-                            durationMs: candidate.durationMs,
-                            isHls: false,
-                            supportsRange: probe.supportsRange,
-                            fetchedAt: Date()
-                        )
-                    }
-                }
+            if let hit = await resolveSoundCloudItem(
+                candidate: entry.candidate,
+                transcodings: entry.transcodings,
+                trackAuth: entry.trackAuth,
+                clientId: clientId
+            ) {
+                return hit
             }
         }
         return nil
@@ -1199,6 +1860,21 @@ final class ExternalAudio: ObservableObject {
 
     private func encodePlus(_ text: String) -> String {
         encode(text).replacingOccurrences(of: "%20", with: "+")
+    }
+
+    private func getData(_ url: URL, headers: [String: String] = [:], maxBytes: Int = 64 * 1024) async -> Data? {
+        guard url.scheme?.lowercased() == "https" else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        do {
+            let (data, response) = try await session.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code), data.count <= maxBytes else { return nil }
+            return data
+        } catch {
+            return nil
+        }
     }
 
     private func getText(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> String? {

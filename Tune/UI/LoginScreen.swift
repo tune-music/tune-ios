@@ -142,3 +142,99 @@ private struct LoginWeb: UIViewRepresentable {
         }
     }
 }
+
+struct VkLoginSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VkLoginWeb {
+                Session.shared.show("ВКонтакте подключён")
+                dismiss()
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .navigationTitle("Вход во ВКонтакте")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct VkLoginWeb: UIViewRepresentable {
+    let onDone: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDone: onDone)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = .black
+        if let url = URL(string: "https://m.vk.ru/") {
+            view.load(URLRequest(url: url))
+        }
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private static let domains = ["vk.ru", "vk.com", "vk.me", "id.vk.com", "id.vk.ru", "login.vk.ru", "login.vk.com"]
+        private let onDone: () -> Void
+        private var finished = false
+        private var exchanging = false
+
+        init(onDone: @escaping () -> Void) {
+            self.onDone = onDone
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard let url = navigationAction.request.url else { return .cancel }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if navigationAction.targetFrame?.isMainFrame != true {
+                return (scheme == "https" || scheme == "about") ? .allow : .cancel
+            }
+            let host = url.host?.lowercased() ?? ""
+            guard scheme == "https",
+                  Self.domains.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) else {
+                return .cancel
+            }
+            return .allow
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !finished, !exchanging else { return }
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            store.getAllCookies { [weak self] cookies in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.finished, !self.exchanging else { return }
+                    var pairs: [String: String] = [:]
+                    for cookie in cookies {
+                        let domain = cookie.domain.lowercased()
+                        if domain.hasSuffix("vk.ru") || domain.hasSuffix("vk.com") {
+                            pairs[cookie.name] = cookie.value
+                        }
+                    }
+                    let merged = pairs.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                    guard merged.contains("remixsid=") else { return }
+                    self.exchanging = true
+                    let ok = await ExternalAudio.shared.connectVk(cookie: merged)
+                    self.exchanging = false
+                    if ok && !self.finished {
+                        self.finished = true
+                        self.onDone()
+                    }
+                }
+            }
+        }
+    }
+}

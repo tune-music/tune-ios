@@ -469,6 +469,16 @@ extension EnvironmentValues {
         get { self[PickPlaylistKey.self] }
         set { self[PickPlaylistKey.self] = newValue }
     }
+
+    /// Открыть выбор варианта трека из других сервисов.
+    var pickExternalVariant: (Track) -> Void {
+        get { self[PickExternalVariantKey.self] }
+        set { self[PickExternalVariantKey.self] = newValue }
+    }
+}
+
+private struct PickExternalVariantKey: EnvironmentKey {
+    static let defaultValue: (Track) -> Void = { _ in }
 }
 
 /// Пункты меню трека: одни и те же в списках и в плеере.
@@ -478,9 +488,11 @@ struct TrackMenu: View {
     var onRemove: (() -> Void)?
     let navigate: (Route) -> Void
     let pick: (Track) -> Void
+    var onPickVariant: ((Track) -> Void)? = nil
     /// Вызывается после выбора пункта: в плеере меню показано листом, и его надо закрыть.
     var done: () -> Void = {}
 
+    @Environment(\.pickExternalVariant) private var envPickVariant
     private var player: Player { Player.shared }
     private var downloads: Downloads { Downloads.shared }
     private var session: Session { Session.shared }
@@ -518,6 +530,14 @@ struct TrackMenu: View {
             pick(track)
         } label: {
             Label("Добавить в плейлист", systemImage: "text.badge.plus")
+        }
+        if Settings.externalFallback && !Settings.offlineMode && !track.isCatalog {
+            Button {
+                done()
+                (onPickVariant ?? envPickVariant)(track)
+            } label: {
+                Label("Варианты из других сервисов", systemImage: "globe")
+            }
         }
         if track.isPrivate {
             Button {
@@ -1706,5 +1726,124 @@ private struct MiniProgress: View {
         }
         .frame(height: 2)
         .background(Theme.text.opacity(0.18), in: Capsule())
+    }
+}
+
+struct ExternalVariantsSheet: View {
+    let track: Track
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var externalAudio = ExternalAudio.shared
+    @State private var options: [ExternalAudioOption] = []
+    @State private var loading = true
+    @State private var resolvingID: String?
+
+    var body: some View {
+        let activeURL = externalAudio.activeHitURL(track.id)?.absoluteString
+        let activeSource = externalAudio.activeSources[track.id]
+        NavigationStack {
+            List {
+                if !track.copyLabel.isEmpty {
+                    Text(track.copyLabel)
+                        .font(.scaled(size: 13))
+                        .foregroundStyle(Theme.dim)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                if loading {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Ищем варианты…")
+                            .font(.scaled(size: 15))
+                            .foregroundStyle(Theme.dim)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                } else {
+                    if externalAudio.hasPinnedHit(track.id) {
+                        Button {
+                            Player.shared.resetExternalVariant(for: track)
+                            dismiss()
+                        } label: {
+                            Text("Автовыбор")
+                                .font(.scaled(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.accentText)
+                        }
+                    }
+                    if options.isEmpty {
+                        Text("Варианты не найдены")
+                            .font(.scaled(size: 15))
+                            .foregroundStyle(Theme.dim)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 24)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    } else {
+                        ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                            let cand = option.candidate
+                            let selected = activeURL != nil ? (cand.streamURL == activeURL) : (cand.source == activeSource && index == 0)
+                            Button {
+                                guard resolvingID == nil else { return }
+                                resolvingID = option.id
+                                Task {
+                                    if let hit = await externalAudio.resolveOption(option) {
+                                        Player.shared.applyExternalVariant(hit, for: track)
+                                        dismiss()
+                                    } else {
+                                        resolvingID = nil
+                                        Session.shared.show("Этот вариант недоступен")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(cand.title)
+                                            .font(.scaled(size: 15, weight: .medium))
+                                            .foregroundStyle(selected ? Theme.accentText : Theme.text)
+                                            .lineLimit(1)
+                                        let durText = cand.durationMs > 0 ? " · \(timeText(Double(cand.durationMs) / 1000.0))" : ""
+                                        let artistText = cand.artist.isEmpty ? cand.source.displayName : cand.artist
+                                        Text("\(artistText)\(durText)")
+                                            .font(.scaled(size: 13))
+                                            .foregroundStyle(Theme.dim)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 6)
+                                    Text(cand.source.shortName)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Theme.accentText)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Theme.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    if resolvingID == option.id {
+                                        ProgressView()
+                                    } else if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(Theme.accentText)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("Варианты трека")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+        }
+        .task(id: track.id) {
+            loading = true
+            options = await externalAudio.searchAllOptions(track)
+            loading = false
+        }
     }
 }

@@ -181,6 +181,7 @@ struct RootView: View {
     @StateObject private var router = Router.shared
     @ObservedObject private var playerWindow = PlayerWindow.shared
     @State private var picking: Track? = Demo.screen == "picker" ? Demo.data.tracks.first : nil
+    @State private var pickingVariant: Track?
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var hasTrack = Player.shared.now.id != nil
@@ -255,11 +256,15 @@ struct RootView: View {
             .environmentObject(router)
             .environment(\.openPlayer, { PlayerWindow.shared.show() })
             .environment(\.pickPlaylist, { picking = $0 })
+            .environment(\.pickExternalVariant, { pickingVariant = $0 })
             .overlay(alignment: .bottom) {
                 ToastView(bottom: true)
             }
             .sheet(item: $picking) { track in
                 PlaylistPicker(track: track)
+            }
+            .sheet(item: $pickingVariant) { track in
+                ExternalVariantsSheet(track: track)
             }
     }
 
