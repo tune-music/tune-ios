@@ -1729,13 +1729,21 @@ private struct MiniProgress: View {
     }
 }
 
+@MainActor
 struct ExternalVariantsSheet: View {
     let track: Track
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var externalAudio = ExternalAudio.shared
-    @State private var options: [ExternalAudioOption] = []
-    @State private var loading = true
+    @State private var options: [ExternalAudioOption]
+    @State private var loading: Bool
     @State private var resolvingID: String?
+
+    init(track: Track) {
+        self.track = track
+        let cached = ExternalAudio.shared.cachedOptions(track.id)
+        _options = State(initialValue: cached ?? [])
+        _loading = State(initialValue: cached == nil)
+    }
 
     var body: some View {
         let activeURL = externalAudio.activeHitURL(track.id)?.absoluteString
@@ -1838,9 +1846,27 @@ struct ExternalVariantsSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        guard !loading else { return }
+                        loading = true
+                        Task {
+                            options = await externalAudio.searchAllOptions(track, forceRefresh: true)
+                            loading = false
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(loading)
+                }
             }
         }
         .task(id: track.id) {
+            if let cached = externalAudio.cachedOptions(track.id) {
+                options = cached
+                loading = false
+                return
+            }
             loading = true
             options = await externalAudio.searchAllOptions(track)
             loading = false
