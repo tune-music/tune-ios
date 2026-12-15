@@ -658,24 +658,21 @@ final class Player: NSObject, ObservableObject {
             ExternalAudio.shared.restoreSource(track.id)
             return (await localAudioItem(existing), nil)
         }
-        guard let hit = await ExternalAudio.shared.resolve(track) else {
-            throw APIError.server("Трек не найден в других сервисах")
+        let (_, dest) = try await ExternalAudio.shared.resolveAndDownload(track) { hit in
+            if hit.isHls {
+                let temp = Storage.stream.appendingPathComponent(".\(UUID().uuidString).part")
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
+                let ext = TrackFiles.format(of: temp) ?? "m4a"
+                TrackFiles.remove(id: cacheID, in: Storage.stream)
+                let target = Storage.stream.appendingPathComponent("\(cacheID).\(ext)")
+                try FileManager.default.moveItem(at: temp, to: target)
+                return target
+            } else {
+                let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
+                return try await TrackFiles.download(id: cacheID, from: source, to: Storage.stream)
+            }
         }
-        let dest: URL
-        if hit.isHls {
-            let temp = Storage.stream.appendingPathComponent(".\(UUID().uuidString).part")
-            defer { try? FileManager.default.removeItem(at: temp) }
-            try await ExternalAudio.shared.downloadHlsAudio(m3u8URL: hit.url, headers: hit.headers, to: temp)
-            let ext = TrackFiles.format(of: temp) ?? "m4a"
-            TrackFiles.remove(id: cacheID, in: Storage.stream)
-            let target = Storage.stream.appendingPathComponent("\(cacheID).\(ext)")
-            try FileManager.default.moveItem(at: temp, to: target)
-            dest = target
-        } else {
-            let source = TrackSource(urls: [hit.url], key: nil, needsFile: true, headers: hit.headers)
-            dest = try await TrackFiles.download(id: cacheID, from: source, to: Storage.stream)
-        }
-        ExternalAudio.shared.rememberSource(track.id, source: hit.source)
         Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
         return (await localAudioItem(dest), nil)
     }
