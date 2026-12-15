@@ -852,7 +852,10 @@ struct ItemGridScreen: View {
 struct SettingsScreen: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
+    @ObservedObject private var externalAudio = ExternalAudio.shared
     @Environment(\.navigate) private var navigate
+    @State private var showVkLogin = false
+    @State private var confirmDisconnectVk = false
     @State private var uncensor = Settings.uncensor
     @State private var catalog = Settings.catalog
     @State private var externalFallback = Settings.externalFallback
@@ -969,10 +972,26 @@ struct SettingsScreen: View {
             Section {
                 Toggle("Искать недоступные треки", isOn: $externalFallback)
                     .tint(Theme.accentText)
+                Button {
+                    if externalAudio.vkAccountName != nil {
+                        confirmDisconnectVk = true
+                    } else {
+                        showVkLogin = true
+                    }
+                } label: {
+                    HStack {
+                        Text("ВКонтакте")
+                            .foregroundStyle(Theme.text)
+                        Spacer(minLength: 8)
+                        Text(externalAudio.vkAccountName ?? "Подключить")
+                            .foregroundStyle(externalAudio.vkAccountName != nil ? Theme.accentText : Theme.dim)
+                            .lineLimit(1)
+                    }
+                }
             } header: {
                 Text("Другие сервисы")
             } footer: {
-                Text("Недоступные в Яндекс Музыке треки автоматически ищутся в открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности. Функция экспериментальная: срабатывает не для всех треков, иногда может найтись другая версия.")
+                Text("Недоступные в Яндекс Музыке треки автоматически ищутся во ВКонтакте, открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности. Функция экспериментальная: срабатывает не для всех треков, иногда может найтись другая версия.")
             }
             Section("Оформление") {
                 Picker("Тема", selection: $appearance) {
@@ -1168,6 +1187,17 @@ struct SettingsScreen: View {
             Settings.externalFallback = value
             if !value { ExternalAudio.shared.clearActive() }
             Uncensor.shared.notifyChanged()
+        }
+        .sheet(isPresented: $showVkLogin) {
+            VkLoginSheet()
+        }
+        .confirmationDialog("Отключить ВКонтакте?", isPresented: $confirmDisconnectVk, titleVisibility: .visible) {
+            Button("Выйти", role: .destructive) {
+                ExternalAudio.shared.clearVkSession()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Поиск и воспроизведение треков из ВКонтакте будут отключены.")
         }
         .onChange(of: appearance) { value in
             Settings.appearance = value

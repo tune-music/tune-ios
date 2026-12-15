@@ -763,6 +763,26 @@ final class Player: NSObject, ObservableObject {
         }
     }
 
+    func applyExternalVariant(_ hit: ExternalAudioHit, for track: Track) {
+        TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
+        ExternalAudio.shared.pinHit(hit, for: track.id)
+        if current?.id == track.id {
+            endCurrent(.skipped)
+            load(index, autoplay: true, resume: 0)
+        } else {
+            play([track], at: 0, context: PlayContext(kind: "various", id: nil, name: track.fullTitle))
+        }
+    }
+
+    func resetExternalVariant(for track: Track) {
+        TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
+        ExternalAudio.shared.clearPinnedHit(track.id)
+        if current?.id == track.id {
+            endCurrent(.skipped)
+            load(index, autoplay: isPlaying, resume: 0)
+        }
+    }
+
     private func attach(_ item: AVPlayerItem, track: Track, resume: Double?) {
         if av.status == .failed {
             let savedPlaying = isPlaying

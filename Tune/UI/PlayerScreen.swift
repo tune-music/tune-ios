@@ -133,6 +133,7 @@ private struct PlayerBody: View {
     @ObservedObject private var externalAudio = ExternalAudio.shared
     @State private var queue = Demo.screen == "queue"
     @State private var picking: Track?
+    @State private var pickingVariant: Track?
     @State private var actions = Demo.screen == "actions"
     @State private var sleep = false
     @State private var sound = false
@@ -190,6 +191,9 @@ private struct PlayerBody: View {
                     // Выбор плейлиста открывается, когда этот лист уже закрылся.
                     pick: { track in
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { picking = track }
+                    },
+                    pickVariant: { track in
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { pickingVariant = track }
                     })
             }
         }
@@ -201,6 +205,9 @@ private struct PlayerBody: View {
         }
         .sheet(item: $picking) { track in
             PlaylistPicker(track: track)
+        }
+        .sheet(item: $pickingVariant) { track in
+            ExternalVariantsSheet(track: track)
         }
         .onChange(of: player.current == nil) { empty in
             if empty { close() }
@@ -396,7 +403,7 @@ private struct PlayerBody: View {
                 }
                 if let externalSource {
                     Button {
-                        session.show("Играет из \(externalSource.displayName)")
+                        pickingVariant = track
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "globe")
@@ -618,6 +625,7 @@ private struct TrackActionsSheet: View {
     let track: Track
     let navigate: (Route) -> Void
     let pick: (Track) -> Void
+    let pickVariant: (Track) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -645,7 +653,7 @@ private struct TrackActionsSheet: View {
                 } label: {
                     Label("Устройства Яндекс Музыки", systemImage: "hifispeaker.and.homepod")
                 }
-                TrackMenu(track: track, inPlayer: true, navigate: navigate, pick: pick, done: { dismiss() })
+                TrackMenu(track: track, inPlayer: true, navigate: navigate, pick: pick, onPickVariant: pickVariant, done: { dismiss() })
             }
             .font(.system(size: 17))
             .listRowBackground(Color.clear)
