@@ -1919,7 +1919,7 @@ final class Player: NSObject, ObservableObject {
         let direct = item.duration.seconds
         if direct.isFinite, direct > 0 { return direct }
         if let range = item.seekableTimeRanges.last?.timeRangeValue {
-            let end = CMTimeGetEnd(range).seconds
+            let end = range.end.seconds
             if end.isFinite, end > 0 { return end }
         }
         return 0

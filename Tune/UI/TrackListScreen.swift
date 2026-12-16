@@ -774,7 +774,7 @@ struct TrackListScreen: View {
     }
 
     private var downloadPanelVisibility: AnyPublisher<Bool, Never> {
-        downloads.$queue.combineLatest(downloads.$failed)
+        downloads.$queue.combineLatest(downloads.$failedItems)
             .map { !$0.0.isEmpty || !$0.1.isEmpty }
             .removeDuplicates()
             .eraseToAnyPublisher()
