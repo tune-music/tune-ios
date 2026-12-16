@@ -1009,7 +1009,7 @@ struct SettingsScreen: View {
                     HStack {
                         Text("Иконка приложения")
                         Spacer()
-                        Text(iconManager.current.title)
+                        Text(iconManager.current.displayTitle)
                             .foregroundStyle(Theme.dim)
                     }
                 }

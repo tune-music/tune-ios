@@ -1,72 +1,107 @@
-import Photos
 import SwiftUI
 import UIKit
 
+enum AppIconGroup: String, CaseIterable, Identifiable {
+    case classic
+    case alternative
+    case other
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .classic: return "Tune"
+        case .alternative: return "Tune Альтернатива"
+        case .other: return "Другие"
+        }
+    }
+}
+
 enum BuiltinAppIcon: String, CaseIterable, Identifiable {
-    case tune
     case circles
     case dark
-    case darkBars
     case light
     case mono
+    case tune
+    case darkBars
+    case lightBars
+    case monoBars
     case rebel
 
     var id: String { rawValue }
 
+    var group: AppIconGroup {
+        switch self {
+        case .circles, .dark, .light, .mono: return .classic
+        case .tune, .darkBars, .lightBars, .monoBars: return .alternative
+        case .rebel: return .other
+        }
+    }
+
     var alternateName: String? {
         switch self {
-        case .tune: return nil
         case .circles: return "AppIconCircles"
         case .dark: return "AppIconDark"
-        case .darkBars: return "AppIconDarkBars"
         case .light: return "AppIconLight"
         case .mono: return "AppIconMono"
+        case .tune: return nil
+        case .darkBars: return "AppIconDarkBars"
+        case .lightBars: return "AppIconLightBars"
+        case .monoBars: return "AppIconMonoBars"
         case .rebel: return "AppIconRebel"
         }
     }
 
     var previewAsset: String {
         switch self {
-        case .tune: return "IconPreviewTune"
         case .circles: return "IconPreviewCircles"
         case .dark: return "IconPreviewDark"
-        case .darkBars: return "IconPreviewDarkBars"
         case .light: return "IconPreviewLight"
         case .mono: return "IconPreviewMono"
+        case .tune: return "IconPreviewTune"
+        case .darkBars: return "IconPreviewDarkBars"
+        case .lightBars: return "IconPreviewLightBars"
+        case .monoBars: return "IconPreviewMonoBars"
         case .rebel: return "IconPreviewRebel"
         }
     }
 
     var title: String {
         switch self {
-        case .tune: return "Tune"
-        case .circles: return "Tune · Кружки"
+        case .circles: return "Tune"
         case .dark: return "Ночная"
-        case .darkBars: return "Ночная · Полосочки"
         case .light: return "Светлая"
         case .mono: return "Монохром"
+        case .tune: return "Tune Альтернатива"
+        case .darkBars: return "Ночная"
+        case .lightBars: return "Светлая"
+        case .monoBars: return "Монохром"
         case .rebel: return "Без цензуры"
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .darkBars: return "Ночная · Альтернатива"
+        case .lightBars: return "Светлая · Альтернатива"
+        case .monoBars: return "Монохром · Альтернатива"
+        default: return title
         }
     }
 
     var subtitle: String {
         switch self {
-        case .tune: return "Классическая с полосочками"
         case .circles: return "Классическая с кружками"
         case .dark: return "Тёмный фон, кружки с золотом"
-        case .darkBars: return "Тёмный фон и полосочки"
         case .light: return "Светлый фон и золотые акценты"
         case .mono: return "Спокойный графит и белый"
+        case .tune: return "Классическая с полосками"
+        case .darkBars: return "Тёмный фон и полоски"
+        case .lightBars: return "Светлый фон и полоски"
+        case .monoBars: return "Спокойный графит и полоски"
         case .rebel: return "Перечёркнутый символ Яндекса"
         }
     }
-}
-
-struct SavedCustomIcon: Codable, Identifiable, Equatable {
-    var id: String
-    var label: String
-    var fileName: String
-    var createdAt: Date
 }
 
 @MainActor
@@ -74,21 +109,10 @@ final class AppIconManager: ObservableObject {
     static let shared = AppIconManager()
 
     @Published private(set) var current: BuiltinAppIcon
-    @Published private(set) var customIcons: [SavedCustomIcon] = []
-
-    private let folder: URL = {
-        let url = Storage.support.appendingPathComponent("CustomIcons", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }()
 
     private init() {
         let active = UIApplication.shared.alternateIconName
         current = BuiltinAppIcon.allCases.first { $0.alternateName == active } ?? .tune
-        let loaded: [SavedCustomIcon] = Storage.load("custom-icons.json") ?? []
-        customIcons = loaded.filter {
-            FileManager.default.fileExists(atPath: folder.appendingPathComponent($0.fileName).path)
-        }
     }
 
     func apply(_ icon: BuiltinAppIcon) async throws {
@@ -99,54 +123,5 @@ final class AppIconManager: ObservableObject {
             try await UIApplication.shared.setAlternateIconName(icon.alternateName)
         }
         current = icon
-    }
-
-    func imageURL(for saved: SavedCustomIcon) -> URL {
-        folder.appendingPathComponent(saved.fileName)
-    }
-
-    func loadImage(for saved: SavedCustomIcon) -> UIImage? {
-        guard let data = try? Data(contentsOf: imageURL(for: saved)) else { return nil }
-        return UIImage(data: data)
-    }
-
-    @discardableResult
-    func saveCustom(label: String, image: UIImage) -> SavedCustomIcon? {
-        guard let data = image.pngData() else { return nil }
-        let id = UUID().uuidString
-        let fileName = "\(id).png"
-        let dest = folder.appendingPathComponent(fileName)
-        do {
-            try data.write(to: dest, options: .atomic)
-        } catch {
-            return nil
-        }
-        let item = SavedCustomIcon(
-            id: id,
-            label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Tune" : label.trimmingCharacters(in: .whitespacesAndNewlines),
-            fileName: fileName,
-            createdAt: Date()
-        )
-        customIcons.insert(item, at: 0)
-        Storage.save(customIcons, "custom-icons.json")
-        return item
-    }
-
-    func deleteCustom(_ item: SavedCustomIcon) {
-        try? FileManager.default.removeItem(at: imageURL(for: item))
-        customIcons.removeAll { $0.id == item.id }
-        Storage.save(customIcons, "custom-icons.json")
-    }
-
-    func saveToPhotos(_ image: UIImage) async -> Bool {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else { return false }
-        return await withCheckedContinuation { continuation in
-            PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            } completionHandler: { ok, _ in
-                continuation.resume(returning: ok)
-            }
-        }
     }
 }
