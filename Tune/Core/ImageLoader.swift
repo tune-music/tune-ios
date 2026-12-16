@@ -85,8 +85,16 @@ final class ImageLoader {
         return UIColor(hue: hue, saturation: min(saturation * 1.15, 0.7), brightness: min(max(brightness, 0.3), 0.46), alpha: 1)
     }
 
+    static func embeddedURI(for trackId: String) -> String {
+        "tune-embedded:\(trackId)"
+    }
+
     private func pinned(_ uri: String) -> URL {
         Storage.covers.appendingPathComponent(Storage.hash(uri))
+    }
+
+    private func embeddedURL(_ trackId: String) -> URL {
+        Storage.covers.appendingPathComponent("emb-\(Storage.hash(trackId)).jpg")
     }
 
     private func downloadData(from url: URL) async -> (Data?, Int?) {
@@ -119,6 +127,18 @@ final class ImageLoader {
             guard let url = MetadataOverrides.file(name), let data = try? Data(contentsOf: url) else { return nil }
             return Self.decode(data, side: side)
         }
+        if uri.hasPrefix("tune-embedded:") {
+            let trackId = String(uri.dropFirst("tune-embedded:".count))
+            let url = embeddedURL(trackId)
+            if let data = try? Data(contentsOf: url), let image = Self.decode(data, side: side) { return image }
+            if let audio = await localAudioURL(for: trackId),
+               await saveEmbeddedArtwork(trackId: trackId, from: audio) != nil,
+               let data = try? Data(contentsOf: url),
+               let image = Self.decode(data, side: side) {
+                return image
+            }
+            return nil
+        }
         // Обложка скачанного трека лежит рядом с ним и видна без сети.
         if let data = try? Data(contentsOf: pinned(uri)), let image = Self.decode(data, side: side) { return image }
         let file = Storage.images.appendingPathComponent("\(Storage.hash(uri))-\(side)")
@@ -138,6 +158,48 @@ final class ImageLoader {
             }
         }
         return nil
+    }
+
+    private func localAudioURL(for trackId: String) async -> URL? {
+        await MainActor.run {
+            Uncensor.shared.localAudio(trackId)
+                ?? ExternalAudio.shared.pinnedFileURL(trackId)
+                ?? Downloads.shared.fileURL(for: trackId)
+                ?? TrackFiles.existing(id: "ext-\(trackId)", in: Storage.stream)
+        }
+    }
+
+    func saveEmbeddedArtwork(trackId: String, from audioURL: URL, alsoPinCover: String? = nil) async -> String? {
+        let dest = embeddedURL(trackId)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            if let alsoPinCover, !alsoPinCover.isEmpty,
+               !alsoPinCover.hasPrefix("tune-embedded:"), !alsoPinCover.hasPrefix("tune-override:"),
+               !FileManager.default.fileExists(atPath: pinned(alsoPinCover).path),
+               let data = try? Data(contentsOf: dest) {
+                try? data.write(to: pinned(alsoPinCover), options: .atomic)
+            }
+            return Self.embeddedURI(for: trackId)
+        }
+        guard let data = await TrackFiles.probeEmbeddedArtwork(url: audioURL), !data.isEmpty else { return nil }
+        try? data.write(to: dest, options: .atomic)
+        if let alsoPinCover, !alsoPinCover.isEmpty,
+           !alsoPinCover.hasPrefix("tune-embedded:"), !alsoPinCover.hasPrefix("tune-override:"),
+           !FileManager.default.fileExists(atPath: pinned(alsoPinCover).path) {
+            try? data.write(to: pinned(alsoPinCover), options: .atomic)
+        }
+        return Self.embeddedURI(for: trackId)
+    }
+
+    func load(cover uri: String?, trackId: String?, side: Int) async -> UIImage? {
+        if let image = await load(uri, side: side) { return image }
+        guard let trackId, !trackId.isEmpty else { return nil }
+        return await load(Self.embeddedURI(for: trackId), side: side)
+    }
+
+    func tone(cover uri: String?, trackId: String?) async -> Color? {
+        if let color = await tone(uri) { return color }
+        guard let trackId, !trackId.isEmpty else { return nil }
+        return await tone(Self.embeddedURI(for: trackId))
     }
 
     /// Сохраняет обложку насовсем: для скачанных треков.
@@ -193,14 +255,18 @@ struct CoverView: View {
     var round = false
     /// Подложка, пока картинки нет. nil — прозрачная: под картинкой виден цвет волны.
     var backdrop: Color? = Theme.raised
+    var trackId: String? = nil
 
-    @State private var loaded: (uri: String, image: UIImage)?
+    @State private var loaded: (key: String, image: UIImage)?
     @State private var retry = 0
 
     var body: some View {
         let side = ImageLoader.side(for: size)
+        let embedded = trackId.map { ImageLoader.embeddedURI(for: $0) }
         let cached = ImageLoader.shared.cached(uri, side: side)
-        let shown = cached ?? (loaded?.uri == uri ? loaded?.image : nil)
+            ?? (embedded.flatMap { ImageLoader.shared.cached($0, side: side) })
+        let taskKey = "\(uri ?? "")|\(trackId ?? "")|\(side)|\(retry)"
+        let shown = cached ?? (loaded?.key == taskKey ? loaded?.image : nil)
         ZStack {
             if let backdrop { backdrop }
             if let shown {
@@ -215,14 +281,14 @@ struct CoverView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: round ? size / 2 : corner, style: .continuous))
-        .task(id: "\(uri ?? "")|\(side)|\(retry)") {
-            guard let uri, !uri.isEmpty, ImageLoader.shared.cached(uri, side: side) == nil else { return }
-            if let image = await ImageLoader.shared.load(uri, side: side), !Task.isCancelled {
-                loaded = (uri, image)
+        .task(id: taskKey) {
+            guard cached == nil, (uri?.isEmpty == false) || (trackId?.isEmpty == false) else { return }
+            if let image = await ImageLoader.shared.load(cover: uri, trackId: trackId, side: side), !Task.isCancelled {
+                loaded = (taskKey, image)
             }
         }
         .onReceive(Connectivity.shared.onlineRestored) {
-            if shown == nil, let uri, !uri.isEmpty {
+            if shown == nil, (uri?.isEmpty == false) || (trackId?.isEmpty == false) {
                 retry += 1
             }
         }

@@ -184,7 +184,24 @@ final class API {
             language: language,
             similarArtists: similarArtists.isEmpty ? nil : similarArtists,
             mediaType: value["type"].string,
-            isrc: TrackISRC.normalize(value["isrc"].string))
+            isrc: TrackISRC.normalize(value["isrc"].string),
+            backgroundVideoUri: normalizeVideoUri(value["backgroundVideoUri"].string))
+    }
+
+    static func normalizeVideoUri(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.lowercased().hasPrefix("https://") {
+            return "https://" + trimmed.dropFirst(8)
+        }
+        if trimmed.lowercased().hasPrefix("http://") {
+            return "https://" + trimmed.dropFirst(7)
+        }
+        if trimmed.hasPrefix("//") {
+            return "https:" + trimmed
+        }
+        return "https://" + trimmed
     }
 
     private static func parsePlaylist(_ value: JSON, owner: String) -> Playlist? {

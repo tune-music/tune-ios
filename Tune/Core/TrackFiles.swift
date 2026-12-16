@@ -1,4 +1,7 @@
+import AVFoundation
 import Foundation
+import ImageIO
+import UIKit
 
 /// Откуда брать файл трека.
 struct TrackSource {
@@ -199,6 +202,48 @@ enum TrackFiles {
             try? FileManager.default.removeItem(at: item.0)
             total -= item.1
         }
+    }
+
+    static func probeDurationMs(url: URL) async -> Int? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        if let duration = try? await asset.load(.duration) {
+            let seconds = duration.seconds
+            if seconds.isFinite && seconds > 0 {
+                let ms = Int((seconds * 1000).rounded())
+                if ms > 0 { return ms }
+            }
+        }
+        return await Task.detached(priority: .utility) {
+            guard let audio = try? AVAudioFile(forReading: url) else { return nil }
+            let rate = audio.processingFormat.sampleRate
+            guard rate > 0, audio.length > 0 else { return nil }
+            let ms = Int((Double(audio.length) / rate * 1000).rounded())
+            return ms > 0 ? ms : nil
+        }.value
+    }
+
+    static func probeEmbeddedArtwork(url: URL, maxSide: Int = 800) async -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let asset = AVURLAsset(url: url)
+        guard let metadata = try? await asset.load(.commonMetadata) else { return nil }
+        for item in metadata where item.commonKey == .commonKeyArtwork {
+            guard let raw = try? await item.load(.dataValue), !raw.isEmpty else { continue }
+            guard let source = CGImageSourceCreateWithData(raw as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                continue
+            }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxSide,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+               let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.9) {
+                return data
+            }
+        }
+        return nil
     }
 }
 

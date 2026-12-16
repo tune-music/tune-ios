@@ -72,6 +72,8 @@
 	<true/>
 	<key>MusicHapticsSupported</key>
 	<true/>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Сохранение созданной иконки Tune в медиатеку</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>UIBackgroundModes</key>

@@ -1676,6 +1676,8 @@ struct TrackListScreen: View {
 /// Очередь загрузок на странице скачанного: что качается, что ждёт и что не вышло.
 private struct DownloadsPanel: View {
     @EnvironmentObject private var downloads: Downloads
+    @EnvironmentObject private var session: Session
+    @State private var showAllFailed = false
 
     private var status: String {
         if downloads.paused { return "На паузе" }
@@ -1714,7 +1716,7 @@ private struct DownloadsPanel: View {
                         .padding(.top, 6)
                 }
             }
-            if !downloads.failed.isEmpty {
+            if !downloads.failedItems.isEmpty {
                 if !downloads.queue.isEmpty {
                     Rectangle()
                         .fill(Theme.text.opacity(0.08))
@@ -1726,11 +1728,11 @@ private struct DownloadsPanel: View {
                         .font(.system(size: 17))
                         .foregroundStyle(Theme.accentText)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Не удалось скачать: \(downloads.failed.count)")
+                        Text("Не удалось скачать: \(downloads.failedItems.count)")
                             .font(.scaled(size: 15, weight: .medium))
                             .foregroundStyle(Theme.text)
-                        Text(downloads.failed.prefix(2).map(\.title).joined(separator: ", "))
-                            .font(.scaled(size: 13))
+                        Text("Нажмите на трек для повтора или удерживайте для копирования")
+                            .font(.scaled(size: 12))
                             .foregroundStyle(Theme.dim)
                             .lineLimit(1)
                     }
@@ -1745,6 +1747,21 @@ private struct DownloadsPanel: View {
                     .background(Theme.accent, in: Capsule())
                     control("xmark") {
                         downloads.forgetFailed()
+                    }
+                }
+                .padding(.bottom, 8)
+                let shownFailed = showAllFailed ? downloads.failedItems : Array(downloads.failedItems.prefix(4))
+                ForEach(shownFailed) { item in
+                    failedRow(item)
+                }
+                if downloads.failedItems.count > 4 {
+                    Button {
+                        showAllFailed.toggle()
+                    } label: {
+                        Text(showAllFailed ? "Свернуть" : "Показать все (\(downloads.failedItems.count))")
+                            .font(.scaled(size: 13, weight: .medium))
+                            .foregroundStyle(Theme.accentText)
+                            .padding(.top, 6)
                     }
                 }
             }
@@ -1765,9 +1782,60 @@ private struct DownloadsPanel: View {
         }
     }
 
+    private func failedRow(_ item: Downloads.FailedItem) -> some View {
+        let track = item.track
+        let subtitle: String = {
+            let reason = item.error ?? "Не удалось скачать"
+            let base = item.exhausted ? "\(reason) · повторите вручную" : reason
+            return track.artists.isEmpty ? base : "\(track.artists) · \(base)"
+        }()
+        return Button {
+            downloads.retry(track.id)
+        } label: {
+            HStack(spacing: 10) {
+                CoverView(uri: track.cover, size: 38, corner: 7, trackId: track.id)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.fullTitle)
+                        .font(.scaled(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.scaled(size: 12))
+                        .foregroundStyle(Theme.dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.dim)
+                    .frame(width: 28, height: 28)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = track.copyLabel
+                session.show("Скопировано")
+            } label: {
+                Label("Скопировать название", systemImage: "doc.on.doc")
+            }
+            Button {
+                downloads.retry(track.id)
+            } label: {
+                Label("Повторить загрузку", systemImage: "arrow.clockwise")
+            }
+            Button(role: .destructive) {
+                downloads.dismissFailed(track.id)
+            } label: {
+                Label("Убрать из списка", systemImage: "xmark")
+            }
+        }
+    }
+
     private func row(_ track: Track) -> some View {
         HStack(spacing: 10) {
-            CoverView(uri: track.cover, size: 38, corner: 7)
+            CoverView(uri: track.cover, size: 38, corner: 7, trackId: track.id)
             VStack(alignment: .leading, spacing: 1) {
                 Text(track.fullTitle)
                     .font(.scaled(size: 15, weight: .medium))
