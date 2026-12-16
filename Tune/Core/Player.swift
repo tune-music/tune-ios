@@ -1990,7 +1990,6 @@ final class Player: NSObject, ObservableObject {
             return .success
         }
         center.likeCommand.localizedTitle = "Нравится"
-        center.dislikeCommand.localizedTitle = "Не нравится"
         center.likeCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let track = self?.current else { return }
@@ -1998,44 +1997,20 @@ final class Player: NSObject, ObservableObject {
             }
             return .success
         }
+        center.dislikeCommand.isEnabled = false
         let session = Session.shared
-        let reactionSettings = NotificationCenter.default.publisher(for: Settings.lockscreenReactionsChanged)
+        let likeSetting = NotificationCenter.default.publisher(for: Settings.lockscreenLikeChanged)
             .map { _ in () }
             .prepend(())
-        let contextPub = now.$kind.combineLatest(now.$item, now.$name)
-        let sessionPub = session.$likedIds.combineLatest(session.$disliked, session.$playlists, session.$profile)
-        now.$id.combineLatest(contextPub, sessionPub, reactionSettings)
-            .sink { [weak self] id, ctx, sess, _ in
-                let (kind, item, name) = ctx
-                let (likedIDs, _, playlists, profile) = sess
-                let enabled = id != nil && profile != nil
+        now.$id.combineLatest(session.$likedIds, session.$profile, likeSetting)
+            .sink { id, likedIDs, profile, _ in
+                let showLike = id != nil && profile != nil && Settings.lockscreenLikeButton
                 let liked = id.map { likedIDs.contains($0) } ?? false
-                let disliked = id.map { session.disliked.contains($0) } ?? false
-                let ownIDs = Set(playlists.map(\.id))
-                let vis = LockscreenReactionPolicy.resolve(
-                    mode: Settings.lockscreenReactions,
-                    contextKind: kind,
-                    contextItem: item,
-                    contextName: name,
-                    ownUid: profile?.uid,
-                    ownPlaylistIDs: ownIDs,
-                    isTrackLiked: liked
-                )
-                center.likeCommand.isEnabled = enabled && vis.showLike
-                center.likeCommand.isActive = enabled && vis.showLike && liked
-                center.dislikeCommand.isEnabled = enabled && vis.showDislike
-                center.dislikeCommand.isActive = enabled && vis.showDislike && disliked
-                _ = self
+                center.likeCommand.isEnabled = showLike
+                center.likeCommand.isActive = showLike && liked
+                center.dislikeCommand.isEnabled = false
             }
             .store(in: &bag)
-        center.dislikeCommand.addTarget { [weak self] _ in
-            guard MPRemoteCommandCenter.shared().dislikeCommand.isEnabled else { return .commandFailed }
-            Task { @MainActor [weak self] in
-                guard let self, let track = self.current, !Session.shared.disliked.contains(track.id) else { return }
-                self.dislikeCurrent()
-            }
-            return .success
-        }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let seconds = event.positionTime

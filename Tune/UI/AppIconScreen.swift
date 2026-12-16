@@ -5,6 +5,7 @@ import UIKit
 struct AppIconSettingsView: View {
     @StateObject private var manager = AppIconManager.shared
     @EnvironmentObject private var session: Session
+    @Environment(\.openURL) private var openURL
     @State private var pickedItem: PhotosPickerItem?
     @State private var studioImage: IdentifiableImage?
     @State private var errorMessage: String?
@@ -93,6 +94,33 @@ struct AppIconSettingsView: View {
                             session.show(ok ? "Сохранено в Фото" : "Нет доступа к Фото")
                         }
                     }
+                    .contextMenu {
+                        if let image {
+                            Button {
+                                Task {
+                                    let ok = await manager.saveToPhotos(image)
+                                    session.show(ok ? "Сохранено в Фото" : "Нет доступа к Фото")
+                                }
+                            } label: {
+                                Label("Сохранить в Фото", systemImage: "square.and.arrow.down")
+                            }
+                        }
+                        ShareLink(item: manager.imageURL(for: item)) {
+                            Label("Поделиться PNG", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            if let url = URL(string: "shortcuts://create-shortcut") {
+                                openURL(url)
+                            }
+                        } label: {
+                            Label("Открыть «Команды»", systemImage: "arrow.up.forward.app")
+                        }
+                        Button(role: .destructive) {
+                            manager.deleteCustom(item)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+                    }
                     .swipeActions(edge: .trailing) {
                         Button("Удалить", role: .destructive) {
                             manager.deleteCustom(item)
@@ -100,9 +128,9 @@ struct AppIconSettingsView: View {
                     }
                 }
             } header: {
-                Text("Своя иконка")
+                Text("Мои иконки")
             } footer: {
-                Text("Загрузите картинку, обрежьте нужную часть и выберите стиль — Tune сделает готовую иконку 1024×1024. На iOS свою картинку можно поставить на экран через приложение «Команды» («Открыть приложение» → Tune → «На экран Домой»).")
+                Text("Созданные иконки сохраняются здесь в списке, в формате 1024×1024. На iOS свою картинку можно поставить на рабочий стол через «Команды» («Открыть приложение» → Tune → «На экран Домой»).")
             }
         }
         .navigationTitle("Иконка приложения")
@@ -112,15 +140,18 @@ struct AppIconSettingsView: View {
             pickedItem = nil
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
-                    studioImage = IdentifiableImage(image: normalizedOrientation(image))
+                   let raw = UIImage(data: data) {
+                    let prepared = await Task.detached(priority: .userInitiated) {
+                        prepareSourceImage(raw, maxSide: 1600)
+                    }.value
+                    studioImage = IdentifiableImage(image: prepared)
                 } else {
                     errorMessage = "Не удалось открыть выбранную картинку"
                 }
             }
         }
         .sheet(item: $studioImage) { entry in
-            CustomIconStudioSheet(source: entry.image)
+            CustomIconStudioSheet(initialSource: entry.image)
         }
         .alert("Иконка приложения", isPresented: Binding(
             get: { errorMessage != nil },
@@ -142,15 +173,6 @@ struct AppIconSettingsView: View {
             }
         }
     }
-
-    private func normalizedOrientation(_ image: UIImage) -> UIImage {
-        if image.imageOrientation == .up { return image }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
-        }
-    }
 }
 
 private struct IdentifiableImage: Identifiable {
@@ -158,13 +180,50 @@ private struct IdentifiableImage: Identifiable {
     let image: UIImage
 }
 
-struct CustomIconStudioSheet: View {
-    let source: UIImage
+private func prepareSourceImage(_ image: UIImage, maxSide: CGFloat = 1600) -> UIImage {
+    let longest = max(image.size.width, image.size.height)
+    let scale = longest > maxSide && longest > 0 ? maxSide / longest : 1
+    let targetSize = CGSize(
+        width: max(1, (image.size.width * scale).rounded()),
+        height: max(1, (image.size.height * scale).rounded())
+    )
+    if scale == 1 && image.imageOrientation == .up {
+        return image
+    }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = false
+    return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+    }
+}
 
+private func rotateImageQuarterTurns(_ image: UIImage, steps: Int) -> UIImage {
+    let normalized = ((steps % 4) + 4) % 4
+    if normalized == 0 { return image }
+    let angle = CGFloat(normalized) * (.pi / 2)
+    let newSize = normalized % 2 == 0
+        ? image.size
+        : CGSize(width: image.size.height, height: image.size.width)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = false
+    return UIGraphicsImageRenderer(size: newSize, format: format).image { ctx in
+        ctx.cgContext.translateBy(x: newSize.width / 2, y: newSize.height / 2)
+        ctx.cgContext.rotate(by: angle)
+        image.draw(in: CGRect(x: -image.size.width / 2, y: -image.size.height / 2, width: image.size.width, height: image.size.height))
+    }
+}
+
+struct CustomIconStudioSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @EnvironmentObject private var session: Session
     @StateObject private var manager = AppIconManager.shared
+
+    @State private var currentSource: UIImage
+    @State private var orientedSource: UIImage
+    @State private var replacementItem: PhotosPickerItem?
 
     @State private var rotationSteps = 0
     @State private var zoom: CGFloat = 1.0
@@ -177,9 +236,15 @@ struct CustomIconStudioSheet: View {
     @State private var iconLabel = "Tune"
     @State private var previewImage: UIImage?
     @State private var exportURL: URL?
+    @State private var previewTask: Task<Void, Never>?
     @State private var saving = false
 
-    private let cropBoxSide: CGFloat = 240
+    private let cropBoxSide: CGFloat = 224
+
+    init(initialSource: UIImage) {
+        _currentSource = State(initialValue: initialSource)
+        _orientedSource = State(initialValue: initialSource)
+    }
 
     var body: some View {
         NavigationStack {
@@ -187,45 +252,57 @@ struct CustomIconStudioSheet: View {
                 Section {
                     VStack(spacing: 12) {
                         cropperCanvas
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Button {
-                                rotationSteps = (rotationSteps + 1) % 4
-                                offset = .zero
-                                lastOffset = .zero
-                                refreshPreview()
+                                applyRotation((rotationSteps + 1) % 4)
                             } label: {
                                 Label("Повернуть", systemImage: "rotate.right")
                                     .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 34)
+                                    .frame(height: 36)
                                     .background(Theme.text.opacity(0.1), in: Capsule())
                             }
+                            .buttonStyle(.plain)
+
                             Button {
-                                rotationSteps = 0
-                                zoom = 1
-                                lastZoom = 1
-                                offset = .zero
-                                lastOffset = .zero
-                                refreshPreview()
+                                resetCrop()
                             } label: {
                                 Label("Сброс", systemImage: "arrow.counterclockwise")
                                     .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                                     .frame(maxWidth: .infinity)
-                                    .frame(height: 34)
+                                    .frame(height: 36)
                                     .background(Theme.text.opacity(0.1), in: Capsule())
                             }
-                        }
-                        .buttonStyle(.plain)
-                        Slider(value: $zoom, in: 1...5) {
-                            Text("Масштаб")
-                        } onEditingChanged: { editing in
-                            if !editing {
-                                lastZoom = zoom
-                                clampOffset()
-                                refreshPreview()
+                            .buttonStyle(.plain)
+
+                            PhotosPicker(selection: $replacementItem, matching: .images) {
+                                Label("Фото", systemImage: "photo")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(Theme.text.opacity(0.1), in: Capsule())
                             }
+                            .buttonStyle(.plain)
                         }
-                        .tint(Theme.accentText)
+                        HStack(spacing: 10) {
+                            Text("Масштаб")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Theme.dim)
+                            Slider(value: $zoom, in: 1...5, onEditingChanged: { editing in
+                                if !editing {
+                                    lastZoom = zoom
+                                    clampOffset()
+                                    schedulePreview(delayMs: 0)
+                                }
+                            })
+                            .tint(Theme.accentText)
+                        }
                     }
                     .padding(.vertical, 6)
                 } header: {
@@ -288,8 +365,12 @@ struct CustomIconStudioSheet: View {
 
                     HStack {
                         Text("Объект")
-                        Slider(value: $options.contentScale, in: 0.62...1.0)
-                            .tint(Theme.accentText)
+                        Slider(value: $options.contentScale, in: 0.62...1.0, onEditingChanged: { editing in
+                            if !editing {
+                                schedulePreview(delayMs: 0)
+                            }
+                        })
+                        .tint(Theme.accentText)
                     }
 
                     TextField("Название ярлыка", text: $iconLabel)
@@ -297,10 +378,18 @@ struct CustomIconStudioSheet: View {
 
                 Section {
                     Button {
-                        saveIcon(toPhotos: true)
+                        saveIcon(toPhotos: false, dismissAfter: true)
                     } label: {
-                        Label(saving ? "Сохранение…" : "Сохранить в Фото", systemImage: "square.and.arrow.down")
+                        Label(saving ? "Сохранение…" : "Сохранить в список", systemImage: "checkmark.circle.fill")
+                            .fontWeight(.semibold)
                             .foregroundStyle(Theme.accentText)
+                    }
+                    .disabled(saving)
+
+                    Button {
+                        saveIcon(toPhotos: true, dismissAfter: false)
+                    } label: {
+                        Label("Сохранить в Фото", systemImage: "square.and.arrow.down")
                     }
                     .disabled(saving)
 
@@ -318,7 +407,7 @@ struct CustomIconStudioSheet: View {
                         Label("Открыть «Команды»", systemImage: "arrow.up.forward.app")
                     }
                 } footer: {
-                    Text("1. Сохраните иконку в Фото.\n2. Откройте «Команды» → «+» → «Открыть приложение» → выберите Tune.\n3. Нажмите «Поделиться» → «На экран Домой» и выберите сохранённую картинку.")
+                    Text("Нажмите «Сохранить в список», чтобы иконка всегда оставалась в «Мои иконки» в Tune, или сразу экспортируйте её в Фото.")
                 }
             }
             .navigationTitle("Своя иконка")
@@ -328,102 +417,158 @@ struct CustomIconStudioSheet: View {
                     Button("Закрыть") { dismiss() }
                 }
             }
-            .onAppear { refreshPreview() }
-            .onChange(of: options) { _ in refreshPreview() }
-            .onChange(of: zoom) { _ in clampOffset() }
+            .onAppear { schedulePreview(delayMs: 0) }
+            .onDisappear { previewTask?.cancel() }
+            .onChange(of: options.style) { _ in schedulePreview(delayMs: 0) }
+            .onChange(of: options.backdrop) { _ in schedulePreview(delayMs: 0) }
+            .onChange(of: options.enhance) { _ in schedulePreview(delayMs: 0) }
+            .onChange(of: options.contentScale) { _ in schedulePreview(delayMs: 70) }
+            .onChange(of: zoom) { _ in
+                clampOffset()
+                schedulePreview(delayMs: 70)
+            }
+            .onChange(of: replacementItem) { item in
+                guard let item else { return }
+                replacementItem = nil
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let raw = UIImage(data: data) {
+                        let prepared = await Task.detached(priority: .userInitiated) {
+                            prepareSourceImage(raw, maxSide: 1600)
+                        }.value
+                        currentSource = prepared
+                        orientedSource = prepared
+                        rotationSteps = 0
+                        zoom = 1
+                        lastZoom = 1
+                        offset = .zero
+                        lastOffset = .zero
+                        schedulePreview(delayMs: 0)
+                    } else {
+                        session.show("Не удалось открыть выбранную картинку")
+                    }
+                }
+            }
         }
     }
 
     private var cropperCanvas: some View {
-        let oriented = orientedImage(source, steps: rotationSteps)
-        let imgW = max(oriented.size.width, 1)
-        let imgH = max(oriented.size.height, 1)
+        let imgW = max(orientedSource.size.width, 1)
+        let imgH = max(orientedSource.size.height, 1)
         let baseScale = cropBoxSide / min(imgW, imgH)
         let displayW = imgW * baseScale * zoom
         let displayH = imgH * baseScale * zoom
 
-        return ZStack {
-            Color(white: 0.08)
-            Image(uiImage: oriented)
-                .resizable()
-                .frame(width: displayW, height: displayH)
-                .offset(offset)
+        // Keep fixed-size Color container as layout root so zooming Image inside .overlay never widens the Form row.
+        return Color(white: 0.08)
+            .frame(maxWidth: .infinity)
+            .frame(height: 268)
+            .overlay {
+                Image(uiImage: orientedSource)
+                    .resizable()
+                    .frame(width: displayW, height: displayH)
+                    .offset(offset)
 
-            Color.black.opacity(0.55)
-                .reverseSquircleMask(side: cropBoxSide, radius: cropBoxSide * 0.22)
-                .allowsHitTesting(false)
+                Color.black.opacity(0.55)
+                    .reverseSquircleMask(side: cropBoxSide, radius: cropBoxSide * 0.22)
+                    .allowsHitTesting(false)
 
-            RoundedRectangle(cornerRadius: cropBoxSide * 0.22, style: .continuous)
-                .stroke(Color.white.opacity(0.85), lineWidth: 2)
-                .frame(width: cropBoxSide, height: cropBoxSide)
-                .allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: cropBoxSide * 0.22, style: .continuous)
+                    .stroke(Color.white.opacity(0.85), lineWidth: 2)
+                    .frame(width: cropBoxSide, height: cropBoxSide)
+                    .allowsHitTesting(false)
 
-            if dragging {
-                Path { path in
-                    let third = cropBoxSide / 3
-                    for i in 1...2 {
-                        let p = CGFloat(i) * third
-                        path.move(to: CGPoint(x: p, y: 0))
-                        path.addLine(to: CGPoint(x: p, y: cropBoxSide))
-                        path.move(to: CGPoint(x: 0, y: p))
-                        path.addLine(to: CGPoint(x: cropBoxSide, y: p))
+                if dragging {
+                    Path { path in
+                        let third = cropBoxSide / 3
+                        for i in 1...2 {
+                            let p = CGFloat(i) * third
+                            path.move(to: CGPoint(x: p, y: 0))
+                            path.addLine(to: CGPoint(x: p, y: cropBoxSide))
+                            path.move(to: CGPoint(x: 0, y: p))
+                            path.addLine(to: CGPoint(x: cropBoxSide, y: p))
+                        }
                     }
+                    .stroke(Color.white.opacity(0.35), lineWidth: 1)
+                    .frame(width: cropBoxSide, height: cropBoxSide)
+                    .allowsHitTesting(false)
                 }
-                .stroke(Color.white.opacity(0.35), lineWidth: 1)
-                .frame(width: cropBoxSide, height: cropBoxSide)
-                .allowsHitTesting(false)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        dragging = true
+                        offset = CGSize(
+                            width: lastOffset.width + value.translation.width,
+                            height: lastOffset.height + value.translation.height
+                        )
+                        clampOffset()
+                    }
+                    .onEnded { _ in
+                        dragging = false
+                        clampOffset()
+                        lastOffset = offset
+                        schedulePreview(delayMs: 0)
+                    }
+            )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        zoom = min(max(lastZoom * value, 1), 5)
+                        clampOffset()
+                    }
+                    .onEnded { _ in
+                        lastZoom = zoom
+                        clampOffset()
+                        schedulePreview(delayMs: 0)
+                    }
+            )
+    }
+
+    private func applyRotation(_ steps: Int) {
+        rotationSteps = steps
+        offset = .zero
+        lastOffset = .zero
+        let src = currentSource
+        Task {
+            let rotated = await Task.detached(priority: .userInitiated) {
+                rotateImageQuarterTurns(src, steps: steps)
+            }.value
+            orientedSource = rotated
+            clampOffset()
+            schedulePreview(delayMs: 0)
         }
-        .frame(height: 280)
-        .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture()
-                .onChanged { value in
-                    dragging = true
-                    offset = CGSize(
-                        width: lastOffset.width + value.translation.width,
-                        height: lastOffset.height + value.translation.height
-                    )
-                    clampOffset()
-                }
-                .onEnded { _ in
-                    dragging = false
-                    clampOffset()
-                    lastOffset = offset
-                    refreshPreview()
-                }
-        )
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onChanged { value in
-                    zoom = min(max(lastZoom * value, 1), 5)
-                    clampOffset()
-                }
-                .onEnded { _ in
-                    lastZoom = zoom
-                    clampOffset()
-                    refreshPreview()
-                }
-        )
+    }
+
+    private func resetCrop() {
+        rotationSteps = 0
+        zoom = 1
+        lastZoom = 1
+        offset = .zero
+        lastOffset = .zero
+        orientedSource = currentSource
+        schedulePreview(delayMs: 0)
     }
 
     private func clampOffset() {
-        let oriented = orientedImage(source, steps: rotationSteps)
-        let imgW = max(oriented.size.width, 1)
-        let imgH = max(oriented.size.height, 1)
+        let imgW = max(orientedSource.size.width, 1)
+        let imgH = max(orientedSource.size.height, 1)
         let baseScale = cropBoxSide / min(imgW, imgH)
         let displayW = imgW * baseScale * zoom
         let displayH = imgH * baseScale * zoom
         let maxX = max(0, (displayW - cropBoxSide) * 0.5)
         let maxY = max(0, (displayH - cropBoxSide) * 0.5)
-        offset.width = min(max(offset.width, -maxX), maxX)
-        offset.height = min(max(offset.height, -maxY), maxY)
+        let clampedW = min(max(offset.width, -maxX), maxX)
+        let clampedH = min(max(offset.height, -maxY), maxY)
+        if offset.width != clampedW || offset.height != clampedH {
+            offset = CGSize(width: clampedW, height: clampedH)
+        }
     }
 
     private func extractCropped(sidePx: Int) -> UIImage {
-        let oriented = orientedImage(source, steps: rotationSteps)
+        let oriented = orientedSource
         let imgW = max(oriented.size.width, 1)
         let imgH = max(oriented.size.height, 1)
         let baseScale = cropBoxSide / min(imgW, imgH)
@@ -433,7 +578,7 @@ struct CustomIconStudioSheet: View {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = false
-        return UIGraphicsImageRenderer(size: CGSize(width: sidePx, height: sidePx), format: format).image { ctx in
+        return UIGraphicsImageRenderer(size: CGSize(width: sidePx, height: sidePx), format: format).image { _ in
             let drawW = imgW * totalScale * outScale
             let drawH = imgH * totalScale * outScale
             let drawX = (CGFloat(sidePx) - drawW) * 0.5 + offset.width * outScale
@@ -442,23 +587,32 @@ struct CustomIconStudioSheet: View {
         }
     }
 
-    private func refreshPreview() {
-        let cropped = extractCropped(sidePx: 512)
-        let currentOptions = options
-        Task.detached(priority: .userInitiated) {
-            let rendered = CustomIconProcessor.render(source: cropped, options: currentOptions, sizePx: 512)
+    private func schedulePreview(delayMs: UInt64) {
+        previewTask?.cancel()
+        previewTask = Task {
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+            let cropped = extractCropped(sidePx: 512)
+            let currentOptions = options
+            let rendered = await Task.detached(priority: .userInitiated) {
+                CustomIconProcessor.render(source: cropped, options: currentOptions, sizePx: 512)
+            }.value
+            if Task.isCancelled { return }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tune-custom-icon.png")
-            if let data = rendered.pngData() {
-                try? data.write(to: tmp, options: .atomic)
-            }
-            await MainActor.run {
-                previewImage = rendered
-                exportURL = tmp
-            }
+            await Task.detached(priority: .utility) {
+                if let data = rendered.pngData() {
+                    try? data.write(to: tmp, options: .atomic)
+                }
+            }.value
+            if Task.isCancelled { return }
+            previewImage = rendered
+            exportURL = tmp
         }
     }
 
-    private func saveIcon(toPhotos: Bool) {
+    private func saveIcon(toPhotos: Bool, dismissAfter: Bool) {
         saving = true
         let cropped = extractCropped(sidePx: 1024)
         let currentOptions = options
@@ -470,25 +624,14 @@ struct CustomIconStudioSheet: View {
             manager.saveCustom(label: label, image: rendered)
             if toPhotos {
                 let ok = await manager.saveToPhotos(rendered)
-                session.show(ok ? "Иконка 1024×1024 сохранена в Фото" : "Сохранено в Tune (нет доступа к Фото)")
+                session.show(ok ? "Иконка 1024×1024 сохранена в список и Фото" : "Сохранено в список (нет доступа к Фото)")
+            } else {
+                session.show("Иконка сохранена в список")
             }
             saving = false
-        }
-    }
-
-    private func orientedImage(_ image: UIImage, steps: Int) -> UIImage {
-        let normalized = steps % 4
-        if normalized == 0 { return image }
-        let angle = CGFloat(normalized) * (.pi / 2)
-        let newSize = normalized % 2 == 0
-            ? image.size
-            : CGSize(width: image.size.height, height: image.size.width)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: newSize, format: format).image { ctx in
-            ctx.cgContext.translateBy(x: newSize.width / 2, y: newSize.height / 2)
-            ctx.cgContext.rotate(by: angle)
-            image.draw(in: CGRect(x: -image.size.width / 2, y: -image.size.height / 2, width: image.size.width, height: image.size.height))
+            if dismissAfter {
+                dismiss()
+            }
         }
     }
 }

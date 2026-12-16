@@ -218,7 +218,12 @@ enum CustomIconProcessor {
         }
         let colors = [top.cgColor, bottom.cgColor] as CFArray
         if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
-            cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: side * 0.4, y: side), options: [])
+            cg.drawLinearGradient(
+                gradient,
+                start: .zero,
+                end: CGPoint(x: side * 0.4, y: side),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
         }
         let glowColors = [glow.cgColor, UIColor.clear.cgColor] as CFArray
         if let radial = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0, 1]) {
@@ -262,7 +267,12 @@ enum CustomIconProcessor {
             cg.clip()
             let gColors = [UIColor.white.withAlphaComponent(0.28).cgColor, UIColor.white.withAlphaComponent(0.03).cgColor] as CFArray
             if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: gColors, locations: [0, 1]) {
-                cg.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: side * 0.46), options: [])
+                cg.drawLinearGradient(
+                    g,
+                    start: .zero,
+                    end: CGPoint(x: 0, y: side * 0.46),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
             }
             cg.restoreGState()
         }

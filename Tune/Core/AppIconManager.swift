@@ -4,50 +4,60 @@ import UIKit
 
 enum BuiltinAppIcon: String, CaseIterable, Identifiable {
     case tune
-    case rebel
+    case circles
     case dark
+    case darkBars
     case light
     case mono
+    case rebel
 
     var id: String { rawValue }
 
     var alternateName: String? {
         switch self {
         case .tune: return nil
-        case .rebel: return "AppIconRebel"
+        case .circles: return "AppIconCircles"
         case .dark: return "AppIconDark"
+        case .darkBars: return "AppIconDarkBars"
         case .light: return "AppIconLight"
         case .mono: return "AppIconMono"
+        case .rebel: return "AppIconRebel"
         }
     }
 
     var previewAsset: String {
         switch self {
         case .tune: return "IconPreviewTune"
-        case .rebel: return "IconPreviewRebel"
+        case .circles: return "IconPreviewCircles"
         case .dark: return "IconPreviewDark"
+        case .darkBars: return "IconPreviewDarkBars"
         case .light: return "IconPreviewLight"
         case .mono: return "IconPreviewMono"
+        case .rebel: return "IconPreviewRebel"
         }
     }
 
     var title: String {
         switch self {
         case .tune: return "Tune"
-        case .rebel: return "Без правил"
+        case .circles: return "Tune · Кружки"
         case .dark: return "Ночная"
+        case .darkBars: return "Ночная · Полосочки"
         case .light: return "Светлая"
         case .mono: return "Монохром"
+        case .rebel: return "Без цензуры"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .tune: return "Фирменная иконка"
-        case .rebel: return "Бунтарская нота против ограничений"
-        case .dark: return "Глубокий чёрный и золото"
-        case .light: return "Светлый фон и тёмные полосы"
+        case .tune: return "Классическая с полосочками"
+        case .circles: return "Классическая с кружками"
+        case .dark: return "Тёмный фон, кружки с золотом"
+        case .darkBars: return "Тёмный фон и полосочки"
+        case .light: return "Светлый фон и золотые акценты"
         case .mono: return "Спокойный графит и белый"
+        case .rebel: return "Перечёркнутый символ Яндекса"
         }
     }
 }

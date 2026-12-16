@@ -272,14 +272,14 @@ enum Settings {
         set { defaults.set(newValue, forKey: "autoLikes") }
     }
 
-    static let lockscreenReactionsChanged = Notification.Name("tune.lockscreenReactionsChanged")
+    static let lockscreenLikeChanged = Notification.Name("tune.lockscreenLikeChanged")
 
-    /// Реакции на экране блокировки: smart, like_only, both, none.
-    static var lockscreenReactions: String {
-        get { defaults.string(forKey: "lockscreenReactions") ?? LockscreenReactionPolicy.smart }
+    /// Показывать кнопку «Нравится» на экране блокировки.
+    static var lockscreenLikeButton: Bool {
+        get { defaults.object(forKey: "lockscreenLikeButton") as? Bool ?? true }
         set {
-            defaults.set(newValue, forKey: "lockscreenReactions")
-            NotificationCenter.default.post(name: lockscreenReactionsChanged, object: nil)
+            defaults.set(newValue, forKey: "lockscreenLikeButton")
+            NotificationCenter.default.post(name: lockscreenLikeChanged, object: nil)
         }
     }
 
@@ -287,64 +287,6 @@ enum Settings {
     static var playerVideoBackground: Bool {
         get { defaults.object(forKey: "playerVideoBackground") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "playerVideoBackground") }
-    }
-}
-
-enum LockscreenReactionPolicy {
-    static let smart = "smart"
-    static let likeOnly = "like_only"
-    static let both = "both"
-    static let none = "none"
-
-    static let options: [(id: String, title: String)] = [
-        (smart, "Умно (без дизлайка в своём)"),
-        (likeOnly, "Только «Мне нравится»"),
-        (both, "Лайк и дизлайк"),
-        (none, "Без реакций"),
-    ]
-
-    static func isOwnContext(
-        contextKind: String,
-        contextItem: String?,
-        contextName: String,
-        ownUid: String?,
-        ownPlaylistIDs: Set<String>
-    ) -> Bool {
-        if contextName == "Мне нравится" || contextName == "Скачанные треки" { return true }
-        if contextKind == "playlist" {
-            let item = contextItem ?? ""
-            if let ownUid, item == "\(ownUid):3" || item.hasPrefix("\(ownUid):") { return true }
-            if !item.isEmpty && ownPlaylistIDs.contains(item) { return true }
-        }
-        return false
-    }
-
-    static func resolve(
-        mode: String?,
-        contextKind: String,
-        contextItem: String?,
-        contextName: String,
-        ownUid: String?,
-        ownPlaylistIDs: Set<String>,
-        isTrackLiked: Bool
-    ) -> (showLike: Bool, showDislike: Bool) {
-        switch mode {
-        case none:
-            return (false, false)
-        case likeOnly:
-            return (true, false)
-        case both:
-            return (true, true)
-        default:
-            let own = isOwnContext(
-                contextKind: contextKind,
-                contextItem: contextItem,
-                contextName: contextName,
-                ownUid: ownUid,
-                ownPlaylistIDs: ownPlaylistIDs
-            )
-            return (true, !own && !isTrackLiked)
-        }
     }
 }
 

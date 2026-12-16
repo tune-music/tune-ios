@@ -863,7 +863,7 @@ struct SettingsScreen: View {
     @State private var appearance = Settings.appearance
     @AppStorage("minimizeMiniPlayer") private var minimizeMiniPlayer = true
     @State private var crossfade = Settings.crossfade
-    @State private var lockscreenReactions = Settings.lockscreenReactions
+    @State private var lockscreenLikeButton = Settings.lockscreenLikeButton
     @State private var playerVideoBackground = Settings.playerVideoBackground
     @AppStorage(PlayerBarConfig.prefKey) private var rawBottomActions = ""
     @State private var lyricsExternal = Settings.lyricsExternal
@@ -1038,17 +1038,14 @@ struct SettingsScreen: View {
                             .foregroundStyle(Theme.dim)
                     }
                 }
-                Picker("Кнопки на экране блокировки", selection: $lockscreenReactions) {
-                    ForEach(LockscreenReactionPolicy.options, id: \.id) { option in
-                        Text(option.title).tag(option.id)
-                    }
-                }
+                Toggle("Кнопка «Нравится» на экране блокировки", isOn: $lockscreenLikeButton)
+                    .tint(Theme.accentText)
                 Toggle("Видеофон в плеере", isOn: $playerVideoBackground)
                     .tint(Theme.accentText)
             } header: {
                 Text("Воспроизведение")
             } footer: {
-                Text("«Авто» — как в Tune Native: переход по точкам, которые Яндекс размечает для каждого трека, не дольше 6 секунд; в волнах-сетах — по их сведению. Треки без разметки, в том числе свои и без цензуры, перетекают ровно за 4 секунды. Выравнивание приводит треки к одной громкости по данным Яндекса, а у скачанных без них — по самому файлу. Режим «Умно» скрывает дизлайк на экране блокировки в избранном и своих плейлистах.")
+                Text("«Авто» — как в Tune Native: переход по точкам, которые Яндекс размечает для каждого трека, не дольше 6 секунд; в волнах-сетах — по их сведению. Треки без разметки, в том числе свои и без цензуры, перетекают ровно за 4 секунды. Выравнивание приводит треки к одной громкости по данным Яндекса, а у скачанных без них — по самому файлу.")
             }
             Section {
                 Button { navigate(.devices) } label: {
@@ -1265,7 +1262,7 @@ struct SettingsScreen: View {
             Settings.normalize = value
             Player.shared.settingsChanged()
         }
-        .onChange(of: lockscreenReactions) { Settings.lockscreenReactions = $0 }
+        .onChange(of: lockscreenLikeButton) { Settings.lockscreenLikeButton = $0 }
         .onChange(of: playerVideoBackground) { Settings.playerVideoBackground = $0 }
         .onChange(of: streamQuality) { Settings.streamQuality = $0 }
         .onChange(of: downloadQuality) { Settings.downloadQuality = $0 }
