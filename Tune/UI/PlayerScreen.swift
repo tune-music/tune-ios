@@ -96,6 +96,9 @@ private struct PlayerBackdrop: View {
                 isPlaying: player.isPlaying || player.isBuffering,
                 isEnabled: videoEnabled,
                 lyricsOpen: lyrics,
+                playbackRate: player.sound.speed,
+                seekRevision: player.seekRevision,
+                positionProvider: { player.livePosition },
                 videoVisible: $videoVisible
             )
         }
