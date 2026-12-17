@@ -237,6 +237,8 @@ struct Track: Codable, Hashable, Identifiable {
     var isrc: String? = nil
     /// Позиция и динамика трека в Чарте, если трек из чарта.
     var chart: ChartMark? = nil
+    /// Ссылка на видео-оформление трека в полноэкранном плеере.
+    var backgroundVideoUri: String? = nil
 
     var isCatalog: Bool { catalog == true }
 

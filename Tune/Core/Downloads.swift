@@ -18,10 +18,21 @@ final class Downloads: ObservableObject {
         var externalSource: String? = nil
     }
 
+    struct FailedItem: Codable, Equatable, Identifiable {
+        var track: Track
+        var error: String? = nil
+        var attempts: Int = 1
+        var exhausted: Bool = false
+
+        var id: String { track.id }
+    }
+
     /// То, что переживает перезапуск: недокачанное и то, что скачать не вышло.
     private struct Pending: Codable {
         var queue: [Track]
-        var failed: [Track]
+        var failed: [Track]? = nil
+        var failedItems: [FailedItem]? = nil
+        var exhaustedIds: [String]? = nil
     }
 
     @Published private(set) var entries: [Entry] = []
@@ -31,7 +42,8 @@ final class Downloads: ObservableObject {
     /// Очередь по порядку: и те, что качаются сейчас, и ждущие.
     @Published private(set) var queue: [Track] = []
     /// Треки, которые скачать не удалось: их можно повторить.
-    @Published private(set) var failed: [Track] = []
+    @Published private(set) var failedItems: [FailedItem] = []
+    var failed: [Track] { failedItems.map(\.track) }
     @Published private(set) var paused = false
     /// Сеть платная (сотовая или раздача с телефона).
     @Published private(set) var cellular = false
@@ -39,6 +51,7 @@ final class Downloads: ObservableObject {
     private var files: [String: String] = [:]
     private var running: Set<String> = []
     private var replaceIDs: Set<String> = []
+    private var exhaustedIds: Set<String> = []
     private let parallel = 2
     private var pendingAssets: Set<String> = []
     private var checkedLyrics: [String: String] = [:]
@@ -78,7 +91,9 @@ final class Downloads: ObservableObject {
             if Demo.screen == "downloads" {
                 let sample = Demo.data.tracks
                 queue = Array(sample.prefix(4))
-                failed = Array(sample.dropFirst(4).prefix(2))
+                failedItems = Array(sample.dropFirst(4).prefix(2)).map {
+                    FailedItem(track: $0, error: "Не найден", attempts: 2, exhausted: true)
+                }
                 for (index, track) in queue.enumerated() { active[track.id] = [0.62, 0.18][safe: index] ?? 0 }
                 running = Set(queue.prefix(2).map(\.id))
             }
@@ -87,7 +102,11 @@ final class Downloads: ObservableObject {
 
         if let pending = Storage.load("download-queue.json", as: Pending.self) {
             queue = pending.queue.filter { files[$0.id] == nil }
-            failed = pending.failed.filter { files[$0.id] == nil }
+            let restored = pending.failedItems ?? (pending.failed ?? []).map {
+                FailedItem(track: $0, error: nil, attempts: 1, exhausted: false)
+            }
+            failedItems = restored.filter { files[$0.id] == nil }
+            exhaustedIds = Set(pending.exhaustedIds ?? []).subtracting(files.keys)
             for track in queue { active[track.id] = 0 }
         }
         pendingAssets = Set(Storage.load("download-assets.json", as: [String].self) ?? [])
@@ -118,6 +137,7 @@ final class Downloads: ObservableObject {
         }
         monitor.start(queue: DispatchQueue(label: "tune.network"))
         Task { @MainActor [weak self] in
+            await self?.backfillLocalMetadata()
             self?.resumeAssets()
             self?.syncReplacements()
         }
@@ -185,16 +205,22 @@ final class Downloads: ObservableObject {
     }
 
     func download(_ track: Track) {
-        download([track])
+        download([track], automatic: false)
     }
 
-    func download(_ list: [Track]) {
+    func download(_ list: [Track], automatic: Bool = false) {
         var added = false
         for track in list where !has(track.id) && active[track.id] == nil
             && !(track.unavailable && !track.uncensored && !track.isCatalog && !Uncensor.shared.hasAudio(track.id)
                 && !(Settings.externalFallback && !track.title.isEmpty)) {
+            if automatic && (exhaustedIds.contains(track.id) || failedItems.first(where: { $0.id == track.id })?.exhausted == true) {
+                continue
+            }
+            if !automatic {
+                exhaustedIds.remove(track.id)
+                failedItems.removeAll { $0.id == track.id }
+            }
             active[track.id] = 0
-            failed.removeAll { $0.id == track.id }
             queue.append(track)
             added = true
         }
@@ -206,13 +232,13 @@ final class Downloads: ObservableObject {
     /// Новые лайки скачиваются сами, если это включено в настройках.
     func auto(_ list: [Track]) {
         guard Settings.autoLikes, !Demo.on else { return }
-        download(list)
+        download(list, automatic: true)
     }
 
     /// Плейлист помечен «скачивать автоматически»: всё новое в нём скачивается само.
     func autoPlaylist(_ playlist: Playlist, _ tracks: [Track]) {
         guard !Demo.on, Settings.isAutoDownloadPlaylist(playlist, ownUid: Session.shared.profile?.uid) else { return }
-        download(tracks)
+        download(tracks, automatic: true)
     }
 
     /// После запуска: проверяет помеченные плейлисты и докачивает то, чего ещё нет.
@@ -225,7 +251,7 @@ final class Downloads: ObservableObject {
         }
         guard !targets.isEmpty else { return }
         for playlist in targets {
-            if let tracks = try? await API.shared.playlistTracks(playlist) { download(tracks) }
+            if let tracks = try? await API.shared.playlistTracks(playlist) { download(tracks, automatic: true) }
         }
     }
 
@@ -277,14 +303,25 @@ final class Downloads: ObservableObject {
         savePending()
     }
 
+    func retry(_ id: String) {
+        guard let item = failedItems.first(where: { $0.id == id }) else { return }
+        download([item.track], automatic: false)
+    }
+
+    func dismissFailed(_ id: String) {
+        failedItems.removeAll { $0.id == id }
+        savePending()
+    }
+
     func retryFailed() {
-        let list = failed
-        failed = []
-        download(list)
+        let list = failedItems.map(\.track)
+        failedItems = []
+        exhaustedIds.subtract(list.map(\.id))
+        download(list, automatic: false)
     }
 
     func forgetFailed() {
-        failed = []
+        failedItems = []
         savePending()
     }
 
@@ -349,7 +386,7 @@ final class Downloads: ObservableObject {
                 if !Connectivity.shared.offline, !holding, !paused, active[id] == nil, !replaceIDs.contains(id) {
                     replaceIDs.insert(id)
                     active[id] = 0
-                    failed.removeAll { $0.id == id }
+                    failedItems.removeAll { $0.id == id }
                     queue.append(refreshed)
                     queued = true
                 }
@@ -462,13 +499,23 @@ final class Downloads: ObservableObject {
                     }
                 }
             }
-            let updatedTrack = Uncensor.shared.refreshTrackMetadata(track)
+            var updatedTrack = Uncensor.shared.refreshTrackMetadata(track)
+            if updatedTrack.durationMs <= 0 || extSource != nil,
+               let probedMs = await TrackFiles.probeDurationMs(url: file), probedMs > 0 {
+                if updatedTrack.durationMs <= 0 {
+                    updatedTrack.durationMs = probedMs
+                }
+            }
             let canonURL = sourceVersion == .uncensored ? Uncensor.shared.canonicalAudioURL(for: track.id) : nil
             let canonRev = sourceVersion == .uncensored ? Uncensor.shared.canonicalAudioRev(for: track.id) : nil
             let canonDur = sourceVersion == .uncensored
                 ? (Uncensor.shared.canonicalAudioDurationMs(for: track.id) ?? (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil))
                 : (updatedTrack.durationMs > 0 ? updatedTrack.durationMs : nil)
             await ImageLoader.shared.pin(updatedTrack.cover)
+            if let embeddedURI = await ImageLoader.shared.saveEmbeddedArtwork(trackId: updatedTrack.id, from: file, alsoPinCover: updatedTrack.cover),
+               updatedTrack.cover == nil || updatedTrack.cover?.isEmpty == true {
+                updatedTrack.cover = embeddedURI
+            }
             let bytes = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             if let existingIndex = entries.firstIndex(where: { $0.track.id == track.id }) {
                 let keptDate = entries[existingIndex].date
@@ -501,6 +548,8 @@ final class Downloads: ObservableObject {
             }
             files[track.id] = file.lastPathComponent
             downloadedIds.insert(track.id)
+            exhaustedIds.remove(track.id)
+            failedItems.removeAll { $0.id == track.id }
             removeUncensoredStreamCache(for: track.id)
             TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
             pendingAssets.insert(track.id)
@@ -510,9 +559,44 @@ final class Downloads: ObservableObject {
             saveAssets()
             pumpAssets()
         } catch {
-            Log.shared.add("загрузка: \(track.id): \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
-            if !failed.contains(where: { $0.id == track.id }) { failed.append(track) }
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            Log.shared.add("загрузка: \(track.id): \(message)")
+            let existingIndex = failedItems.firstIndex(where: { $0.id == track.id })
+            let prevAttempts = existingIndex.map { failedItems[$0].attempts } ?? 0
+            let nextAttempts = prevAttempts + 1
+            let lowered = message.lowercased()
+            let notFound = lowered.contains("не найден") || lowered.contains("недоступ") || lowered.contains("not found")
+            let exhausted = nextAttempts >= (notFound ? 2 : 3)
+            if exhausted { exhaustedIds.insert(track.id) }
+            let item = FailedItem(track: track, error: message, attempts: nextAttempts, exhausted: exhausted)
+            if let existingIndex {
+                failedItems[existingIndex] = item
+            } else {
+                failedItems.append(item)
+            }
         }
+    }
+
+    private func backfillLocalMetadata() async {
+        guard !Demo.on, !entries.isEmpty else { return }
+        var changed = false
+        for idx in entries.indices {
+            let file = Storage.tracks.appendingPathComponent(entries[idx].file)
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            if entries[idx].track.durationMs <= 0, let probed = await TrackFiles.probeDurationMs(url: file), probed > 0 {
+                entries[idx].track.durationMs = probed
+                if (entries[idx].audioDurationMs ?? 0) <= 0 { entries[idx].audioDurationMs = probed }
+                changed = true
+            }
+            let cover = entries[idx].track.cover
+            if cover == nil || cover?.isEmpty == true {
+                if let embedded = await ImageLoader.shared.saveEmbeddedArtwork(trackId: entries[idx].track.id, from: file) {
+                    entries[idx].track.cover = embedded
+                    changed = true
+                }
+            }
+        }
+        if changed { save() }
     }
 
     private func pumpAssets() {
@@ -568,7 +652,8 @@ final class Downloads: ObservableObject {
 
     func removeAll() {
         cancelAll()
-        failed = []
+        failedItems = []
+        exhaustedIds.removeAll()
         entries.removeAll()
         files.removeAll()
         downloadedIds.removeAll()
@@ -595,7 +680,7 @@ final class Downloads: ObservableObject {
 
     private func savePending() {
         if Demo.on { return }
-        let snapshot = Pending(queue: queue, failed: failed)
+        let snapshot = Pending(queue: queue, failed: nil, failedItems: failedItems, exhaustedIds: Array(exhaustedIds))
         Task.detached(priority: .utility) { Storage.save(snapshot, "download-queue.json") }
     }
 

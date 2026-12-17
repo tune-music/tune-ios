@@ -853,6 +853,7 @@ struct SettingsScreen: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
     @ObservedObject private var externalAudio = ExternalAudio.shared
+    @ObservedObject private var iconManager = AppIconManager.shared
     @Environment(\.navigate) private var navigate
     @State private var showVkLogin = false
     @State private var confirmDisconnectVk = false
@@ -862,6 +863,9 @@ struct SettingsScreen: View {
     @State private var appearance = Settings.appearance
     @AppStorage("minimizeMiniPlayer") private var minimizeMiniPlayer = true
     @State private var crossfade = Settings.crossfade
+    @State private var lockscreenLikeButton = Settings.lockscreenLikeButton
+    @State private var playerVideoBackground = Settings.playerVideoBackground
+    @AppStorage(PlayerBarConfig.prefKey) private var rawBottomActions = ""
     @State private var lyricsExternal = Settings.lyricsExternal
     @State private var waveWheel = Settings.waveWheel
     @State private var waveWords = Settings.waveWords
@@ -999,6 +1003,16 @@ struct SettingsScreen: View {
                     Text("Тёмная").tag(1)
                     Text("Светлая").tag(2)
                 }
+                NavigationLink {
+                    AppIconSettingsView()
+                } label: {
+                    HStack {
+                        Text("Иконка приложения")
+                        Spacer()
+                        Text(iconManager.current.displayTitle)
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
                 if #available(iOS 26.1, *) {
                     Toggle("Сворачивать мини-плеер при прокрутке", isOn: $minimizeMiniPlayer)
                         .tint(Theme.accentText)
@@ -1013,6 +1027,20 @@ struct SettingsScreen: View {
                     Text("8 секунд").tag(8)
                 }
                 Toggle("Выравнивать громкость", isOn: $normalize)
+                    .tint(Theme.accentText)
+                NavigationLink {
+                    PlayerButtonsSettingsView()
+                } label: {
+                    HStack {
+                        Text("Кнопки в плеере")
+                        Spacer()
+                        Text(plural(PlayerBarConfig.parse(rawBottomActions).count, "кнопка", "кнопки", "кнопок"))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
+                Toggle("Кнопка «Нравится» на экране блокировки", isOn: $lockscreenLikeButton)
+                    .tint(Theme.accentText)
+                Toggle("Видеофон в плеере", isOn: $playerVideoBackground)
                     .tint(Theme.accentText)
             } header: {
                 Text("Воспроизведение")
@@ -1234,6 +1262,8 @@ struct SettingsScreen: View {
             Settings.normalize = value
             Player.shared.settingsChanged()
         }
+        .onChange(of: lockscreenLikeButton) { Settings.lockscreenLikeButton = $0 }
+        .onChange(of: playerVideoBackground) { Settings.playerVideoBackground = $0 }
         .onChange(of: streamQuality) { Settings.streamQuality = $0 }
         .onChange(of: downloadQuality) { Settings.downloadQuality = $0 }
         .onChange(of: offlineMode) {
@@ -1418,5 +1448,130 @@ struct LogScreen: View {
             }
         }
         .onAppear { text = Log.shared.text }
+    }
+}
+
+struct PlayerButtonsSettingsView: View {
+    @AppStorage(PlayerBarConfig.prefKey) private var rawActions = ""
+
+    private var active: [PlayerBottomAction] {
+        PlayerBarConfig.parse(rawActions)
+    }
+
+    private var remaining: [PlayerBottomAction] {
+        var list: [PlayerBottomAction] = []
+        if !active.contains(.playlist) { list.append(.playlist) }
+        for item in PlayerBottomAction.allCases where item != .playlist && !active.contains(item) {
+            list.append(item)
+        }
+        return list
+    }
+
+    private func save(_ next: [PlayerBottomAction]) {
+        rawActions = PlayerBarConfig.serialize(next)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Group {
+                    if active.count <= 6 {
+                        HStack(spacing: 0) {
+                            ForEach(Array(active.enumerated()), id: \.element.id) { index, action in
+                                if index > 0 { Spacer(minLength: 4) }
+                                Image(systemName: action.systemImage)
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .frame(width: 40, height: 38)
+                            }
+                        }
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(active) { action in
+                                    Image(systemName: action.systemImage)
+                                        .font(.system(size: 19, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                        .frame(width: 40, height: 38)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } header: {
+                Text("Предпросмотр")
+            }
+
+            Section {
+                ForEach(active) { action in
+                    HStack(spacing: 12) {
+                        Image(systemName: action.systemImage)
+                            .font(.system(size: 17))
+                            .foregroundStyle(Theme.accentText)
+                            .frame(width: 24)
+                        Text(action.label)
+                            .foregroundStyle(Theme.text)
+                        Spacer()
+                        if active.count > 1 {
+                            Button {
+                                save(active.filter { $0 != action })
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.red)
+                                    .font(.system(size: 18))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .onMove { source, destination in
+                    var next = active
+                    next.move(fromOffsets: source, toOffset: destination)
+                    save(next)
+                }
+            } header: {
+                Text("На панели")
+            } footer: {
+                Text("Перетаскивайте строки за правый край, чтобы менять порядок кнопок. Если кнопок больше 6, панель прокручивается горизонтально.")
+            }
+
+            if !remaining.isEmpty {
+                Section("Можно добавить") {
+                    ForEach(remaining) { action in
+                        Button {
+                            save(active + [action])
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: action.systemImage)
+                                    .font(.system(size: 17))
+                                    .foregroundStyle(Theme.dim)
+                                    .frame(width: 24)
+                                Text(action.label)
+                                    .foregroundStyle(Theme.text)
+                                Spacer()
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundStyle(Theme.accentText)
+                                    .font(.system(size: 18))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if active != PlayerBarConfig.defaults {
+                Section {
+                    Button("Сбросить по умолчанию") {
+                        save(PlayerBarConfig.defaults)
+                    }
+                    .foregroundStyle(Theme.accentText)
+                }
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle("Кнопки в плеере")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

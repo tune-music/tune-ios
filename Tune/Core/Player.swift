@@ -691,11 +691,13 @@ final class Player: NSObject, ObservableObject {
             }
         }
         Task.detached(priority: .utility) { TrackFiles.trimStreamCache() }
+        Task { _ = await ImageLoader.shared.saveEmbeddedArtwork(trackId: track.id, from: dest, alsoPinCover: track.cover) }
         return (await localAudioItem(dest), nil)
     }
 
     private func localAudioItem(_ url: URL) async -> AVPlayerItem {
-        let item = AVPlayerItem(url: url)
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let item = AVPlayerItem(asset: asset)
         _ = await audioEffects.install(on: item)
         item.audioTimePitchAlgorithm = sound.pitchAlgorithm
         return item
@@ -896,9 +898,18 @@ final class Player: NSObject, ObservableObject {
         case .readyToPlay:
             failures = 0
             audioEffects.setActiveTimebase(item.timebase)
-            let length = item.duration.seconds
-            if length.isFinite, length > 0 {
-                progress.duration = length
+            let resolvedLength = resolvedItemLength(item)
+            if resolvedLength > 0 {
+                progress.duration = resolvedLength
+            } else if let urlAsset = item.asset as? AVURLAsset, urlAsset.url.isFileURL {
+                let trackId = current?.id
+                let fileURL = urlAsset.url
+                Task { @MainActor [weak self] in
+                    guard let self, let ms = await TrackFiles.probeDurationMs(url: fileURL), ms > 0 else { return }
+                    guard self.current?.id == trackId, self.progress.duration <= 0 else { return }
+                    self.progress.duration = Double(ms) / 1000
+                    self.refreshNowPlaying()
+                }
             }
             refreshNowPlaying()
         default:
@@ -1881,10 +1892,11 @@ final class Player: NSObject, ObservableObject {
             listen?.played += Self.tickInterval
         }
         if av.currentItem?.status == .readyToPlay,
-           let liveLength = av.currentItem?.duration.seconds,
-           liveLength.isFinite, liveLength > 0,
-           abs(liveLength - progress.duration) > 0.5 {
-            progress.duration = liveLength
+           let item = av.currentItem {
+            let liveLength = resolvedItemLength(item)
+            if liveLength > 0, abs(liveLength - progress.duration) > 0.5 {
+                progress.duration = liveLength
+            }
         }
         // Плавный переход: трек дошёл до начала своего окна затухания, и следующий
         // тоже допускает сведение. Повтор одного трека переходом не идёт.
@@ -1901,6 +1913,16 @@ final class Player: NSObject, ObservableObject {
         if Date().timeIntervalSince(lastSave) > 15 {
             savePosition()
         }
+    }
+
+    private func resolvedItemLength(_ item: AVPlayerItem) -> Double {
+        let direct = item.duration.seconds
+        if direct.isFinite, direct > 0 { return direct }
+        if let range = item.seekableTimeRanges.last?.timeRangeValue {
+            let end = range.end.seconds
+            if end.isFinite, end > 0 { return end }
+        }
+        return 0
     }
 
     private func statusChanged() {
@@ -1968,7 +1990,6 @@ final class Player: NSObject, ObservableObject {
             return .success
         }
         center.likeCommand.localizedTitle = "Нравится"
-        center.dislikeCommand.localizedTitle = "Не нравится"
         center.likeCommand.addTarget { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let track = self?.current else { return }
@@ -1976,22 +1997,20 @@ final class Player: NSObject, ObservableObject {
             }
             return .success
         }
+        center.dislikeCommand.isEnabled = false
         let session = Session.shared
-        now.$id.combineLatest(session.$likedIds, session.$profile)
-            .sink { id, likedIDs, profile in
-                let enabled = id != nil && profile != nil
+        let likeSetting = NotificationCenter.default.publisher(for: Settings.lockscreenLikeChanged)
+            .map { _ in () }
+            .prepend(())
+        now.$id.combineLatest(session.$likedIds, session.$profile, likeSetting)
+            .sink { id, likedIDs, profile, _ in
+                let showLike = id != nil && profile != nil && Settings.lockscreenLikeButton
                 let liked = id.map { likedIDs.contains($0) } ?? false
-                center.likeCommand.isEnabled = enabled
-                center.likeCommand.isActive = enabled && liked
+                center.likeCommand.isEnabled = showLike
+                center.likeCommand.isActive = showLike && liked
+                center.dislikeCommand.isEnabled = false
             }
             .store(in: &bag)
-        center.dislikeCommand.addTarget { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, let track = self.current, !Session.shared.disliked.contains(track.id) else { return }
-                self.dislikeCurrent()
-            }
-            return .success
-        }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let seconds = event.positionTime
@@ -2343,7 +2362,7 @@ final class Player: NSObject, ObservableObject {
     private func loadArtwork(_ track: Track) {
         if artwork?.id == track.id { return }
         Task { [weak self] in
-            guard let image = await ImageLoader.shared.load(track.cover, side: 800) else { return }
+            guard let image = await ImageLoader.shared.load(cover: track.cover, trackId: track.id, side: 800) else { return }
             guard let self, self.current?.id == track.id else { return }
             self.artwork = (track.id, Self.makeArtwork(image))
             self.refreshNowPlaying()

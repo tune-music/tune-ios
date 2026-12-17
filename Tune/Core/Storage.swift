@@ -271,6 +271,23 @@ enum Settings {
         get { defaults.bool(forKey: "autoLikes") }
         set { defaults.set(newValue, forKey: "autoLikes") }
     }
+
+    static let lockscreenLikeChanged = Notification.Name("tune.lockscreenLikeChanged")
+
+    /// Показывать кнопку «Нравится» на экране блокировки.
+    static var lockscreenLikeButton: Bool {
+        get { defaults.object(forKey: "lockscreenLikeButton") as? Bool ?? true }
+        set {
+            defaults.set(newValue, forKey: "lockscreenLikeButton")
+            NotificationCenter.default.post(name: lockscreenLikeChanged, object: nil)
+        }
+    }
+
+    /// Видео-оформление трека в полноэкранном плеере.
+    static var playerVideoBackground: Bool {
+        get { defaults.object(forKey: "playerVideoBackground") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "playerVideoBackground") }
+    }
 }
 
 /// Аккаунт, в который входили на этом устройстве.

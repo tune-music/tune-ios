@@ -216,12 +216,14 @@ struct RootView: View {
         }
         .onOpenURL { url in
             guard session.token != nil else { return }
-            if url.scheme == TuneChannel.linkScheme, url.path.isEmpty, let action = url.host,
-               ["player", "wave", "likes", "search"].contains(action) {
-                QuickAction.run(action)
-            } else {
-                Links.open(url)
+            if url.scheme == TuneChannel.linkScheme, url.path.isEmpty {
+                if url.host == nil || url.host?.isEmpty == true { return }
+                if let action = url.host, ["player", "wave", "likes", "search"].contains(action) {
+                    QuickAction.run(action)
+                    return
+                }
             }
+            Links.open(url)
         }
         .onReceive(Player.shared.now.$id.map { $0 != nil }.removeDuplicates()) { visible in
             if hasTrack != visible { hasTrack = visible }

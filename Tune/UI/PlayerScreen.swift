@@ -20,12 +20,14 @@ struct PlayerScreen: View {
     @State private var gestureBox = GestureStateBox()
     /// Текст песни показывается на месте обложки.
     @State private var lyrics = Demo.screen == "lyrics"
+    @State private var videoVisible = false
+    @State private var horizontalDragging = false
 
     var body: some View {
-        PlayerBody(lyrics: $lyrics)
+        PlayerBody(lyrics: $lyrics, videoVisible: videoVisible, horizontalDragging: horizontalDragging)
             .environmentObject(swipe)
             .background {
-                PlayerBackdrop()
+                PlayerBackdrop(lyrics: lyrics, videoVisible: $videoVisible)
             }
             .overlay(alignment: .top) {
                 ToastView()
@@ -48,6 +50,7 @@ struct PlayerScreen: View {
                         case .vertical:
                             PlayerWindow.shared.drag(move.height)
                         case .horizontal:
+                            if !horizontalDragging { horizontalDragging = true }
                             swipe.move(move.width - gestureBox.origin)
                         case .ignored, nil:
                             break
@@ -56,6 +59,7 @@ struct PlayerScreen: View {
                     .onEnded { value in
                         let locked = gestureBox.axis
                         gestureBox.axis = nil
+                        horizontalDragging = false
                         switch locked {
                         case .horizontal:
                             let far = abs(value.translation.width) > 70 || abs(value.predictedEndTranslation.width) > 220
@@ -75,19 +79,29 @@ struct PlayerScreen: View {
     }
 }
 
-/// Фон плеера: цвет обложки, уходящий в чёрный.
+/// Фон плеера: цвет обложки, уходящий в чёрный, и видео-оформление трека при наличии.
 private struct PlayerBackdrop: View {
+    let lyrics: Bool
+    @Binding var videoVisible: Bool
     @EnvironmentObject private var player: Player
+    @AppStorage("playerVideoBackground") private var videoEnabled = true
     @State private var tone = Theme.tone
 
     var body: some View {
         ZStack {
             Color(white: 0.05)
             LinearGradient(colors: [tone, Color(white: 0.05)], startPoint: .top, endPoint: .bottom)
+            PlayerVideoBackdropView(
+                videoURL: player.current?.backgroundVideoUri.flatMap(URL.init(string:)),
+                isPlaying: player.isPlaying || player.isBuffering,
+                isEnabled: videoEnabled,
+                lyricsOpen: lyrics,
+                videoVisible: $videoVisible
+            )
         }
         .ignoresSafeArea()
-        .task(id: player.current?.cover) {
-            let color = await ImageLoader.shared.tone(player.current?.cover)
+        .task(id: "\(player.current?.id ?? "")|\(player.current?.cover ?? "")") {
+            let color = await ImageLoader.shared.tone(cover: player.current?.cover, trackId: player.current?.id)
             withAnimation(.easeInOut(duration: 0.4)) { tone = color ?? Theme.tone }
         }
     }
@@ -96,6 +110,7 @@ private struct PlayerBackdrop: View {
 /// Обложка: при смене трека новая въезжает с той стороны, куда смахнули.
 private struct PlayerCover: View {
     let side: CGFloat
+    let dimmedForVideo: Bool
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var swipe: CoverSwipe
 
@@ -103,6 +118,8 @@ private struct PlayerCover: View {
         TrackPager(style: .cover, track: player.current, drag: swipe)
             .frame(width: side, height: side)
             .scaleEffect(player.isPlaying ? 1 : 0.9)
+            .opacity(dimmedForVideo ? 0 : 1)
+            .animation(.easeInOut(duration: 0.25), value: dimmedForVideo)
             .animation(.spring(response: 0.45, dampingFraction: 0.75), value: player.isPlaying)
             .task(id: player.current?.id) {
                 guard !Demo.on, !Connectivity.shared.offline, !Settings.offlineMode,
@@ -125,12 +142,16 @@ private struct PlayerCover: View {
 /// источников (плеер, коллекция, загрузки), а не от сдвига под пальцем.
 private struct PlayerBody: View {
     @Binding var lyrics: Bool
+    let videoVisible: Bool
+    let horizontalDragging: Bool
     @Environment(\.closePlayer) private var close
     @EnvironmentObject private var player: Player
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var router: Router
     @ObservedObject private var externalAudio = ExternalAudio.shared
+    @AppStorage(PlayerBarConfig.prefKey) private var rawBottomActions = ""
+    @AppStorage("streamQuality") private var streamQuality = Settings.streamQuality
     @State private var queue = Demo.screen == "queue"
     @State private var picking: Track?
     @State private var pickingVariant: Track?
@@ -149,7 +170,7 @@ private struct PlayerBody: View {
                             .id(track.id)
                             .transition(.opacity)
                     } else {
-                        PlayerCover(side: side)
+                        PlayerCover(side: side, dimmedForVideo: videoVisible && !horizontalDragging)
                             .transition(.opacity.combined(with: .scale(scale: 0.92)))
                     }
                 }
@@ -468,8 +489,36 @@ private struct PlayerBody: View {
     }
 
     private func bottom(_ track: Track) -> some View {
+        let items = PlayerBarConfig.parse(rawBottomActions)
+        return Group {
+            if items.count <= 6 {
+                HStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, action in
+                        if index > 0 { Spacer(minLength: 4) }
+                        bottomButton(action, track: track)
+                    }
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(items) { action in
+                            bottomButton(action, track: track)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                }
+            }
+        }
+        .buttonStyle(PressStyle())
+        .font(.system(size: 21, weight: .medium))
+        .foregroundStyle(.white.opacity(0.85))
+    }
+
+    @ViewBuilder
+    private func bottomButton(_ action: PlayerBottomAction, track: Track) -> some View {
         let soundActive = player.sound.needsAudioMix || player.sound.speed != 1
-        return HStack {
+        switch action {
+        case .lyrics:
             Button {
                 lyrics.toggle()
             } label: {
@@ -479,10 +528,11 @@ private struct PlayerBody: View {
                     .background(lyrics ? Color.white.opacity(0.14) : Color.clear, in: Circle())
                     .contentShape(Circle())
             }
-            Spacer()
+            .accessibilityLabel(action.label)
+        case .output:
             RoutePicker()
                 .frame(width: 44, height: 44)
-            Spacer()
+        case .sound:
             Button {
                 sound = true
             } label: {
@@ -492,8 +542,8 @@ private struct PlayerBody: View {
                     .background(soundActive ? Color.white.opacity(0.14) : Color.clear, in: Circle())
                     .contentShape(Circle())
             }
-            .accessibilityLabel("Настройки звука")
-            Spacer()
+            .accessibilityLabel(action.label)
+        case .sleep:
             Button {
                 sleep = true
             } label: {
@@ -503,7 +553,8 @@ private struct PlayerBody: View {
                     .background(sleeping ? Color.white.opacity(0.14) : Color.clear, in: Circle())
                     .contentShape(Circle())
             }
-            Spacer()
+            .accessibilityLabel(action.label)
+        case .download:
             if let value = downloads.active[track.id] {
                 ProgressRing(value: value)
                     .frame(width: 22, height: 22)
@@ -522,24 +573,138 @@ private struct PlayerBody: View {
                     downloads.download(track)
                 } label: {
                     Image(systemName: "arrow.down.circle")
-                        .accessibilityLabel("Скачать")
+                        .accessibilityLabel(action.label)
                         .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 }
             }
-            Spacer()
+        case .queue:
             Button {
                 queue = true
             } label: {
                 Image(systemName: "list.bullet")
-                    .accessibilityLabel("Очередь")
+                    .accessibilityLabel(action.label)
                     .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
+        case .playlist:
+            Button {
+                picking = track
+            } label: {
+                Image(systemName: "text.badge.plus")
+                    .accessibilityLabel(action.label)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+        case .share:
+            if let url = track.shareURL {
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up")
+                        .accessibilityLabel(action.label)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+            } else {
+                Button {
+                    copyTrackTitle(track)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .accessibilityLabel(action.label)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+            }
+        case .speed:
+            let speedChanged = abs(player.sound.speed - 1) > 0.001
+            Menu {
+                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { value in
+                    Button {
+                        var next = player.sound
+                        next.speed = value
+                        player.updateSound(next)
+                    } label: {
+                        let label = "\(value.formatted(.number.precision(.fractionLength(0...2))))×"
+                        if abs(player.sound.speed - value) < 0.01 {
+                            Label(label, systemImage: "checkmark")
+                        } else {
+                            Text(label)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "gauge.with.needle")
+                    .foregroundStyle(speedChanged ? Theme.accent : Color.white.opacity(0.85))
+                    .frame(width: 44, height: 44)
+                    .background(speedChanged ? Color.white.opacity(0.14) : Color.clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(action.label)
+        case .quality:
+            Menu {
+                ForEach([("lossless", "Высокое"), ("nq", "Обычное"), ("lq", "Экономное")], id: \.0) { code, title in
+                    Button {
+                        streamQuality = code
+                        Settings.streamQuality = code
+                        session.show("Качество: \(title)")
+                    } label: {
+                        if streamQuality == code {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "waveform")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(action.label)
+        case .like:
+            let liked = session.isLiked(track.id)
+            Button {
+                session.toggleLike(track)
+            } label: {
+                Image(systemName: liked ? "heart.fill" : "heart")
+                    .foregroundStyle(liked ? Theme.accent : Color.white.opacity(0.85))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(action.label)
+        case .dislike:
+            let disliked = session.disliked.contains(track.id)
+            Button(action: player.dislikeCurrent) {
+                Image(systemName: disliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                    .foregroundStyle(disliked ? Theme.accent : Color.white.opacity(0.85))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(action.label)
+        case .variants:
+            let hasSource = externalAudio.activeSources[track.id] != nil
+            let canPick = (Settings.externalFallback && !Connectivity.shared.offline && !TuneCatalogID.isSyntheticTrack(track.id)) ||
+                ExternalAudio.shared.hasPinnedVariant(track.id)
+            Button {
+                pickingVariant = track
+            } label: {
+                Image(systemName: "globe")
+                    .foregroundStyle(hasSource ? Theme.accent : Color.white.opacity(0.85))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .disabled(!canPick)
+            .opacity(canPick ? 1 : 0.35)
+            .accessibilityLabel(action.label)
+        case .copy:
+            Button {
+                copyTrackTitle(track)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(action.label)
         }
-        .buttonStyle(PressStyle())
-        .font(.system(size: 21, weight: .medium))
-        .foregroundStyle(.white.opacity(0.85))
     }
 }
 
@@ -631,7 +796,7 @@ private struct TrackActionsSheet: View {
     var body: some View {
         List {
             HStack(spacing: 12) {
-                CoverView(uri: track.cover, size: 56, corner: 10)
+                CoverView(uri: track.cover, size: 56, corner: 10, trackId: track.id)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(track.fullTitle)
                         .font(.scaled(size: 17, weight: .semibold))
@@ -865,7 +1030,7 @@ private struct QueueSheet: View {
                                     .padding(.top, 8)
                             }
                             HStack(spacing: 12) {
-                                CoverView(uri: track.cover, size: 46, corner: 8)
+                                CoverView(uri: track.cover, size: 46, corner: 8, trackId: track.id)
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
                                         Text(track.fullTitle)

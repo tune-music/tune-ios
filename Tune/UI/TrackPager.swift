@@ -107,8 +107,10 @@ final class TrackPage: UIView {
         request += 1
         let mine = request
         let uri = track?.cover
+        let trackId = track?.id
         let side = ImageLoader.side(for: style == .cover ? 360 : 44)
-        if let ready = ImageLoader.shared.cached(uri, side: side) {
+        if let ready = ImageLoader.shared.cached(uri, side: side)
+            ?? trackId.flatMap({ ImageLoader.shared.cached(ImageLoader.embeddedURI(for: $0), side: side) }) {
             art.image = ready
             note.isHidden = true
             return
@@ -116,7 +118,7 @@ final class TrackPage: UIView {
         art.image = nil
         note.isHidden = false
         Task { @MainActor [weak self] in
-            let image = await ImageLoader.shared.load(uri, side: side)
+            let image = await ImageLoader.shared.load(cover: uri, trackId: trackId, side: side)
             guard let self, self.request == mine, let image else { return }
             UIView.transition(with: self.art, duration: 0.12, options: [.transitionCrossDissolve, .allowUserInteraction]) {
                 self.art.image = image

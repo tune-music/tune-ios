@@ -267,13 +267,15 @@ final class ExternalAudio: ObservableObject {
             target = try await TrackFiles.download(id: track.id, from: source, to: Storage.pinned)
         }
         TrackFiles.remove(id: "ext-\(track.id)", in: Storage.stream)
+        _ = await ImageLoader.shared.saveEmbeddedArtwork(trackId: track.id, from: target, alsoPinCover: track.cover)
+        let probedDuration = hit.durationMs > 0 ? hit.durationMs : ((await TrackFiles.probeDurationMs(url: target)) ?? 0)
         pinnedFiles[track.id] = target
         pinnedRecords[track.id] = PinnedExternalRecord(
             source: hit.source,
             url: hit.url.absoluteString,
             title: hit.title,
             artist: hit.artist,
-            durationMs: hit.durationMs
+            durationMs: probedDuration
         )
         Storage.save(pinnedRecords, "pinned_external.json")
         pinHit(hit, for: track.id)

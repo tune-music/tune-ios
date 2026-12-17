@@ -950,7 +950,7 @@ extension TrackRow {
             }
             .frame(width: 30, height: 44)
         } else {
-            CoverView(uri: track.cover, size: 50, corner: 8)
+            CoverView(uri: track.cover, size: 50, corner: 8, trackId: track.id)
                 .overlay {
                     if playing {
                         ZStack {
@@ -1704,9 +1704,9 @@ struct MiniPlayer: View {
             .contentShape(shape)
             .padding(.horizontal, attached ? 0 : 10)
             .padding(.bottom, attached ? 0 : 6)
-            .task(id: track.cover) {
+            .task(id: "\(track.id)|\(track.cover ?? "")") {
                 guard !attached else { return }
-                let color = await ImageLoader.shared.tone(track.cover)
+                let color = await ImageLoader.shared.tone(cover: track.cover, trackId: track.id)
                 guard !Task.isCancelled else { return }
                 tone = color ?? Theme.tone
             }
