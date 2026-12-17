@@ -121,6 +121,7 @@ final class Player: NSObject, ObservableObject {
     @Published private(set) var appleMusicHapticsTrackAvailable: Bool? = nil
     @Published private(set) var appleMusicHapticsResolving = false
     @Published private(set) var appleMusicHapticsIsrc: String? = nil
+    @Published private(set) var seekRevision: Int = 0
     private let audioEffects = AudioEffects()
     private var effectsTask: Task<Void, Never>?
     private var versionTrackID: String?
@@ -142,6 +143,10 @@ final class Player: NSObject, ObservableObject {
     }
 
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
+    var livePosition: Double {
+        let raw = av.currentTime().seconds
+        return (raw.isFinite && raw >= 0) ? raw : max(0, progress.position)
+    }
     var isWave: Bool { wave != nil || offlineWave != nil || context.kind == "radio" }
 
     private enum EndReason {
@@ -1371,6 +1376,7 @@ final class Player: NSObject, ObservableObject {
 
     func seek(to seconds: Double) {
         progress.position = seconds
+        seekRevision &+= 1
         audioEffects.flushHaptics()
         listen?.seek = true
         guard av.currentItem != nil else {
