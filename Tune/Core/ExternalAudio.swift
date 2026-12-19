@@ -10,7 +10,6 @@ enum ExternalAudioSource: String, Codable, Hashable, Sendable {
     case mp3pm
     case jioSaavn
     case soundCloud
-    case youtubeMusic
     case audius
     case invidious
 
@@ -23,7 +22,6 @@ enum ExternalAudioSource: String, Codable, Hashable, Sendable {
         case .mp3pm: return "MP3.pm"
         case .jioSaavn: return "JioSaavn"
         case .soundCloud: return "SoundCloud"
-        case .youtubeMusic: return "YT Music"
         case .audius: return "Audius"
         case .invidious: return "Invidious"
         }
@@ -38,7 +36,6 @@ enum ExternalAudioSource: String, Codable, Hashable, Sendable {
         case .mp3pm: return "MP3.pm"
         case .jioSaavn: return "JioSaavn"
         case .soundCloud: return "SoundCloud"
-        case .youtubeMusic: return "YouTube Music"
         case .audius: return "Audius"
         case .invidious: return "Invidious"
         }
@@ -142,6 +139,7 @@ final class ExternalAudio: ObservableObject {
     private static let scIdTTL: TimeInterval = 24 * 60 * 60
     private static let invidiousTTL: TimeInterval = 6 * 60 * 60
     private static let jioSaavnKey = "38346591"
+    private static let scProxyBase = "https://tune-sc-proxy.netlify.app"
     private static let webUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
     private static let unwantedVariants = [
         "cover", "live", "karaoke", "instrumental", "remix", "slowed", "reverb",
@@ -692,7 +690,7 @@ final class ExternalAudio: ObservableObject {
     }
 
     private enum ResolveProvider: Sendable {
-        case vk, mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, youtubeMusic, audius, invidious
+        case vk, mp3uk, hitmotop, lMusic, mp3pm, jioSaavn, soundCloud, audius, invidious
 
         var source: ExternalAudioSource {
             switch self {
@@ -703,7 +701,6 @@ final class ExternalAudio: ObservableObject {
             case .mp3pm: return .mp3pm
             case .jioSaavn: return .jioSaavn
             case .soundCloud: return .soundCloud
-            case .youtubeMusic: return .youtubeMusic
             case .audius: return .audius
             case .invidious: return .invidious
             }
@@ -726,7 +723,7 @@ final class ExternalAudio: ObservableObject {
         }
         guard includeTier2 else { return nil }
         let tier2: [ResolveProvider] = [
-            .audius, .youtubeMusic, .invidious,
+            .audius, .invidious,
         ].filter { !exclude.contains($0.source) }
         return await raceProviders(tier2, track: track, query: query)
     }
@@ -740,7 +737,6 @@ final class ExternalAudio: ObservableObject {
         case .mp3pm: return await tryMp3Pm(track: track, query: query)
         case .jioSaavn: return await tryJioSaavn(track: track, query: query)
         case .soundCloud: return await trySoundCloud(track: track, query: query)
-        case .youtubeMusic: return await tryYouTubeMusic(track: track, query: query)
         case .audius: return await tryAudius(track: track, query: query)
         case .invidious: return await tryInvidiousAuto(track: track, query: query)
         }
@@ -767,7 +763,7 @@ final class ExternalAudio: ObservableObject {
             ? "\(primaryArtist) \(stripped)".trimmingCharacters(in: .whitespacesAndNewlines)
             : rawQuery
 
-        var providers: [ResolveProvider] = [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud, .audius, .youtubeMusic]
+        var providers: [ResolveProvider] = [.mp3uk, .hitmotop, .lMusic, .mp3pm, .jioSaavn, .soundCloud, .audius]
         if hasVkSession { providers.insert(.vk, at: 0) }
         let providerCount = providers.count
 
@@ -866,12 +862,6 @@ final class ExternalAudio: ObservableObject {
                     soundCloudAuth: item.trackAuth
                 )
             }
-        case .youtubeMusic:
-            var cands = await searchYouTubeMusic(query: rawQuery, withSongsFilter: true)
-            if cands.isEmpty {
-                cands = await searchYouTubeMusic(query: rawQuery, withSongsFilter: false)
-            }
-            return cands.compactMap { wrapLoose($0, track: track) }
         case .invidious:
             return []
         }
@@ -892,15 +882,11 @@ final class ExternalAudio: ObservableObject {
         case .jioSaavn:
             return await resolveJioSaavnHit(cand)
         case .soundCloud:
-            guard let clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
             return await resolveSoundCloudItem(
                 candidate: cand,
                 transcodings: option.soundCloudTranscodings,
-                trackAuth: option.soundCloudAuth,
-                clientId: clientId
+                trackAuth: option.soundCloudAuth
             )
-        case .youtubeMusic:
-            return await resolveYouTubePlayer(cand)
         case .invidious:
             return nil
         }
@@ -1615,24 +1601,42 @@ final class ExternalAudio: ObservableObject {
         return nil
     }
 
+    private func scProxyHlsURL(base: String, streamURL: String) -> String {
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        return "\(trimmed)/sc/hls?url=\(encode(streamURL))"
+    }
+
+    private func scProxyMediaURL(base: String, mediaURL: String, rewrite: Bool) -> String {
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        return "\(trimmed)/sc/media?url=\(encode(mediaURL))\(rewrite ? "&rewrite=1" : "")"
+    }
+
     private func searchSoundCloudItems(query: String) async -> [(candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?)] {
-        guard var clientId = await soundCloudClientId(forceRefresh: false) else { return [] }
         let headers = ["User-Agent": Self.webUA]
-        var (status, search) = await getJSONWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
+        var search = await getJSON(
+            "\(Self.scProxyBase)/sc/search?q=\(encode(query))&limit=20&compact=1",
             headers: headers
         )
-        if status == 401 || status == 403 {
-            guard let refreshed = await soundCloudClientId(forceRefresh: true) else { return [] }
-            clientId = refreshed
-            (_, search) = await getJSONWithStatus(
+        if !(search?["collection"].isArray ?? false) {
+            guard var clientId = await soundCloudClientId(forceRefresh: false) else { return [] }
+            var status = 0
+            (status, search) = await getJSONWithStatus(
                 "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
                 headers: headers
             )
+            if status == 401 || status == 403 {
+                guard let refreshed = await soundCloudClientId(forceRefresh: true) else { return [] }
+                clientId = refreshed
+                (_, search) = await getJSONWithStatus(
+                    "https://api-v2.soundcloud.com/search/tracks?q=\(encode(query))&client_id=\(clientId)&limit=20",
+                    headers: headers
+                )
+            }
         }
         guard let collection = search?["collection"].array, !collection.isEmpty else { return [] }
         return collection.compactMap { item in
-            if item["policy"].string == "SNIP" { return nil }
+            let policy = item["policy"].string ?? ""
+            if policy == "SNIP" || policy == "BLOCK" { return nil }
             guard let id = item["id"].idText, let title = item["title"].string else { return nil }
             let artist = item["user"]["username"].string ?? ""
             let durationMs = max(0, item["duration"].int ?? 0)
@@ -1647,10 +1651,65 @@ final class ExternalAudio: ObservableObject {
     private func resolveSoundCloudItem(
         candidate: ExternalAudioCandidate,
         transcodings: [SoundCloudTranscoding],
-        trackAuth: String?,
-        clientId: String
+        trackAuth: String?
     ) async -> ExternalAudioHit? {
         let headers = ["User-Agent": Self.webUA]
+        let authQuery = (trackAuth.flatMap { $0.isEmpty ? nil : $0 }).map { "&auth=\(encode($0))" } ?? ""
+        for transcoding in transcodings {
+            let resolveURL = "\(Self.scProxyBase)/sc/resolve?url=\(encode(transcoding.url))\(authQuery)"
+            guard let resolved = await getJSON(resolveURL, headers: headers),
+                  let streamStr = resolved["url"].string,
+                  streamStr.hasPrefix("https://") else { continue }
+
+            if transcoding.isHls && transcoding.priority <= 3 {
+                guard let hlsURL = URL(string: scProxyHlsURL(base: Self.scProxyBase, streamURL: streamStr)) else { continue }
+                return ExternalAudioHit(
+                    source: .soundCloud,
+                    url: hlsURL,
+                    headers: headers,
+                    title: candidate.title,
+                    artist: candidate.artist,
+                    durationMs: candidate.durationMs,
+                    isHls: false,
+                    supportsRange: false,
+                    fetchedAt: Date()
+                )
+            } else if transcoding.isHls {
+                let proxiedM3u8Str = scProxyMediaURL(base: Self.scProxyBase, mediaURL: streamStr, rewrite: true)
+                guard let proxiedM3u8URL = URL(string: proxiedM3u8Str),
+                      let m3u8 = await getText(proxiedM3u8Str, headers: headers, maxBytes: 1024 * 1024),
+                      let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: proxiedM3u8URL).first else { continue }
+                let probe = await probeStream(probeURL, headers: headers)
+                if probe.ok {
+                    return ExternalAudioHit(
+                        source: .soundCloud,
+                        url: proxiedM3u8URL,
+                        headers: headers,
+                        title: candidate.title,
+                        artist: candidate.artist,
+                        durationMs: candidate.durationMs,
+                        isHls: true,
+                        supportsRange: true,
+                        fetchedAt: Date()
+                    )
+                }
+            } else {
+                guard let proxiedMediaURL = URL(string: scProxyMediaURL(base: Self.scProxyBase, mediaURL: streamStr, rewrite: false)) else { continue }
+                return ExternalAudioHit(
+                    source: .soundCloud,
+                    url: proxiedMediaURL,
+                    headers: headers,
+                    title: candidate.title,
+                    artist: candidate.artist,
+                    durationMs: candidate.durationMs,
+                    isHls: false,
+                    supportsRange: true,
+                    fetchedAt: Date()
+                )
+            }
+        }
+
+        guard let clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
         let authSuffix = (trackAuth.map { !$0.isEmpty } == true) ? "&track_authorization=\(encode(trackAuth!))" : ""
         for transcoding in transcodings {
             let sep = transcoding.url.contains("?") ? "&" : "?"
@@ -1713,7 +1772,7 @@ final class ExternalAudio: ObservableObject {
 
     private func trySoundCloudQuery(track: Track, query: String) async -> ExternalAudioHit? {
         let items = await searchSoundCloudItems(query: query)
-        guard !items.isEmpty, let clientId = await soundCloudClientId(forceRefresh: false) else { return nil }
+        guard !items.isEmpty else { return nil }
         let scored = items.compactMap { entry -> (candidate: ExternalAudioCandidate, transcodings: [SoundCloudTranscoding], trackAuth: String?, score: Int)? in
             if track.durationMs > 60_000 && entry.candidate.durationMs > 0 && entry.candidate.durationMs < 40_000 { return nil }
             let score = Self.scoreCandidate(track: track, candidate: entry.candidate)
@@ -1725,117 +1784,9 @@ final class ExternalAudio: ObservableObject {
             if let hit = await resolveSoundCloudItem(
                 candidate: entry.candidate,
                 transcodings: entry.transcodings,
-                trackAuth: entry.trackAuth,
-                clientId: clientId
+                trackAuth: entry.trackAuth
             ) {
                 return hit
-            }
-        }
-        return nil
-    }
-
-    private func tryYouTubeMusic(track: Track, query: String) async -> ExternalAudioHit? {
-        var candidates = await searchYouTubeMusic(query: query, withSongsFilter: true)
-        if candidates.isEmpty {
-            candidates = await searchYouTubeMusic(query: query, withSongsFilter: false)
-        }
-        for candidate in rank(candidates, for: track).prefix(2) {
-            if let hit = await resolveYouTubePlayer(candidate) {
-                return hit
-            }
-        }
-        return nil
-    }
-
-    private func searchYouTubeMusic(query: String, withSongsFilter: Bool) async -> [ExternalAudioCandidate] {
-        var body: [String: Any] = [
-            "context": [
-                "client": [
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20250312.01.00",
-                    "hl": "ru",
-                    "gl": "RU",
-                ]
-            ],
-            "query": query,
-        ]
-        if withSongsFilter {
-            body["params"] = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
-        }
-        guard let root = await postJSON(
-            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-            body: body,
-            headers: ["User-Agent": Self.webUA, "Origin": "https://music.youtube.com"]
-        ) else { return [] }
-
-        var renderers: [JSON] = []
-        collectRenderers(root, key: "musicResponsiveListItemRenderer", out: &renderers)
-        return renderers.compactMap { item in
-            let videoId = item["playlistItemData"]["videoId"].string
-                ?? item["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]["playNavigationEndpoint"]["watchEndpoint"]["videoId"].string
-            guard let videoId, !videoId.isEmpty else { return nil }
-            let columns = item["flexColumns"].array
-            guard let firstCol = columns.first else { return nil }
-            let title = firstCol["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].array
-                .compactMap { $0["text"].string }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { return nil }
-            let subtitleRuns = columns.count > 1 ? columns[1]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].array : []
-            let parts = subtitleRuns.compactMap { $0["text"].string?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty && $0 != "•" }
-            let durationMs = Self.parseDurationMs(parts.last)
-            let skipWords: Set<String> = ["трек", "песня", "сингл", "альбом", "song", "single", "album", "видео", "video"]
-            let artist = parts.first { Self.parseDurationMs($0) == 0 && !skipWords.contains($0.lowercased()) } ?? ""
-            return ExternalAudioCandidate(id: videoId, title: title, artist: artist, durationMs: durationMs, source: .youtubeMusic)
-        }
-    }
-
-    private func resolveYouTubePlayer(_ candidate: ExternalAudioCandidate) async -> ExternalAudioHit? {
-        let clients: [(client: [String: Any], ua: String)] = [
-            (
-                ["clientName": "IOS", "clientVersion": "20.10.4", "deviceModel": "iPhone16,2", "hl": "ru", "gl": "RU"],
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
-            ),
-            (
-                ["clientName": "ANDROID_VR", "clientVersion": "1.60.19", "androidSdkVersion": 32, "hl": "ru", "gl": "RU"],
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-            ),
-        ]
-        for (clientObj, ua) in clients {
-            let body: [String: Any] = [
-                "context": ["client": clientObj],
-                "videoId": candidate.id,
-                "contentCheckOk": true,
-                "racyOk": true,
-            ]
-            guard let response = await postJSON(
-                "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
-                body: body,
-                headers: ["User-Agent": ua]
-            ) else { continue }
-            if let status = response["playabilityStatus"]["status"].string, status != "OK" { continue }
-            let best = response["streamingData"]["adaptiveFormats"].array
-                .filter {
-                    let mime = $0["mimeType"].string ?? ""
-                    return mime.hasPrefix("audio/mp4") && ($0["url"].string?.hasPrefix("https://") ?? false)
-                }
-                .sorted { ($0["bitrate"].int ?? 0) > ($1["bitrate"].int ?? 0) }
-                .first
-            if let urlStr = best?["url"].string, let url = URL(string: urlStr) {
-                let headers = ["User-Agent": ua]
-                let probe = await probeStream(url, headers: headers, requireFullGet: true)
-                if probe.ok {
-                    return ExternalAudioHit(
-                        source: .youtubeMusic,
-                        url: url,
-                        headers: headers,
-                        title: candidate.title,
-                        artist: candidate.artist,
-                        durationMs: candidate.durationMs,
-                        isHls: false,
-                        supportsRange: probe.supportsRange,
-                        fetchedAt: Date()
-                    )
-                }
             }
         }
         return nil
@@ -1946,21 +1897,6 @@ final class ExternalAudio: ObservableObject {
         return value
     }
 
-    private func collectRenderers(_ node: JSON, key: String, out: inout [JSON]) {
-        if let dict = node.dict {
-            if let found = dict[key] {
-                out.append(JSON(found))
-            }
-            for (k, v) in dict where k != key {
-                collectRenderers(JSON(v), key: key, out: &out)
-            }
-        } else if node.isArray {
-            for item in node.array {
-                collectRenderers(item, key: key, out: &out)
-            }
-        }
-    }
-
     private func encode(_ text: String) -> String {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: ":#[]@!$&'()*+,;=/\\?")
@@ -2020,25 +1956,5 @@ final class ExternalAudio: ObservableObject {
         guard let data = text?.data(using: .utf8) else { return (code, nil) }
         let parsed = JSON.parse(data)
         return (code, parsed.exists ? parsed : nil)
-    }
-
-    private func postJSON(_ urlString: String, body: [String: Any], headers: [String: String] = [:]) async -> JSON? {
-        guard urlString.hasPrefix("https://"),
-              let url = URL(string: urlString),
-              let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.httpBody = bodyData
-        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        do {
-            let (data, response) = try await session.data(for: req)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code) else { return nil }
-            let parsed = JSON.parse(data)
-            return parsed.exists ? parsed : nil
-        } catch {
-            return nil
-        }
     }
 }
