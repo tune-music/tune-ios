@@ -1737,6 +1737,8 @@ struct ExternalVariantsSheet: View {
     @State private var options: [ExternalAudioOption]
     @State private var loading: Bool
     @State private var resolvingID: String?
+    @State private var reloadTask: Task<Void, Never>?
+    @State private var resolveTask: Task<Void, Never>?
 
     init(track: Track) {
         self.track = track
@@ -1824,18 +1826,26 @@ struct ExternalVariantsSheet: View {
                             Button {
                                 guard resolvingID == nil else { return }
                                 resolvingID = option.id
-                                Task {
+                                resolveTask?.cancel()
+                                resolveTask = Task {
                                     guard let hit = await externalAudio.resolveOption(option) else {
+                                        guard !Task.isCancelled else { return }
                                         resolvingID = nil
+                                        resolveTask = nil
                                         Session.shared.show("Этот вариант недоступен")
                                         return
                                     }
+                                    guard !Task.isCancelled else { return }
                                     do {
                                         _ = try await externalAudio.savePinnedVariant(for: track, hit: hit)
+                                        guard !Task.isCancelled else { return }
+                                        resolveTask = nil
                                         Player.shared.applyExternalVariant(hit, for: track)
                                         dismiss()
                                     } catch {
+                                        guard !Task.isCancelled else { return }
                                         resolvingID = nil
+                                        resolveTask = nil
                                         Session.shared.show("Не удалось сохранить вариант")
                                     }
                                 }
@@ -1887,9 +1897,13 @@ struct ExternalVariantsSheet: View {
                         Button {
                             guard !loading else { return }
                             loading = true
-                            Task {
-                                options = await externalAudio.searchAllOptions(track, forceRefresh: true)
+                            reloadTask?.cancel()
+                            reloadTask = Task {
+                                let fetched = await externalAudio.searchAllOptions(track, forceRefresh: true)
+                                guard !Task.isCancelled else { return }
+                                options = fetched
                                 loading = false
+                                reloadTask = nil
                             }
                         } label: {
                             Image(systemName: "arrow.clockwise")
@@ -1904,14 +1918,26 @@ struct ExternalVariantsSheet: View {
                 loading = false
                 return
             }
+            if !options.isEmpty {
+                loading = false
+                return
+            }
             if let cached = externalAudio.cachedOptions(track.id) {
                 options = cached
                 loading = false
                 return
             }
             loading = true
-            options = await externalAudio.searchAllOptions(track)
+            let fetched = await externalAudio.searchAllOptions(track)
+            guard !Task.isCancelled else { return }
+            options = fetched
             loading = false
+        }
+        .onDisappear {
+            reloadTask?.cancel()
+            reloadTask = nil
+            resolveTask?.cancel()
+            resolveTask = nil
         }
     }
 }

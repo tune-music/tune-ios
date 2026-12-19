@@ -122,7 +122,6 @@ final class ExternalAudio: ObservableObject {
     private var negativeCache: [String: Date] = [:]
     private var invidiousHosts: [String] = []
     private var invidiousHostsAt: Date = .distantPast
-    private var scClientIdTask: Task<String?, Never>?
     private var vkSession: VkSessionRecord?
     private var vkRefreshTask: Task<String?, Never>?
 
@@ -770,6 +769,7 @@ final class ExternalAudio: ObservableObject {
         enum SearchBatch: Sendable {
             case items([ExternalAudioOption])
             case timeout
+            case cancelled
         }
 
         let collected = await withTaskGroup(of: SearchBatch.self) { group -> [ExternalAudioOption] in
@@ -780,8 +780,12 @@ final class ExternalAudio: ObservableObject {
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
-                return .timeout
+                do {
+                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    return .timeout
+                } catch {
+                    return .cancelled
+                }
             }
             var all: [ExternalAudioOption] = []
             var finished = 0
@@ -794,7 +798,7 @@ final class ExternalAudio: ObservableObject {
                         group.cancelAll()
                         return all
                     }
-                case .timeout:
+                case .timeout, .cancelled:
                     group.cancelAll()
                     return all
                 }
@@ -820,7 +824,7 @@ final class ExternalAudio: ObservableObject {
             result.append(opt)
             if result.count >= 50 { break }
         }
-        if !result.isEmpty {
+        if !result.isEmpty && !Task.isCancelled {
             optionsCache[track.id] = (result, Date())
         }
         return result
@@ -1617,6 +1621,7 @@ final class ExternalAudio: ObservableObject {
             "\(Self.scProxyBase)/sc/search?q=\(encode(query))&limit=20&compact=1",
             headers: headers
         )
+        if Task.isCancelled { return [] }
         if !(search?["collection"].isArray ?? false) {
             guard var clientId = await soundCloudClientId(forceRefresh: false) else { return [] }
             var status = 0
@@ -1858,43 +1863,37 @@ final class ExternalAudio: ObservableObject {
     }
 
     private func soundCloudClientId(forceRefresh: Bool) async -> String? {
+        if Task.isCancelled { return nil }
         let defaults = UserDefaults.standard
         if !forceRefresh,
            let cached = defaults.string(forKey: "scClientId"), !cached.isEmpty,
            Date().timeIntervalSince1970 - defaults.double(forKey: "scClientIdAt") < Self.scIdTTL {
             return cached
         }
-        if !forceRefresh, let inFlight = scClientIdTask {
-            return await inFlight.value
-        }
-        let task = Task<String?, Never> { @MainActor in
-            guard let html = await self.getText("https://soundcloud.com", headers: ["User-Agent": Self.webUA]) else { return nil }
-            guard let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#),
-                  let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#),
-                  let queryIdRegex = try? NSRegularExpression(pattern: #"client_id=([a-zA-Z0-9]{32})"#) else {
-                return nil
-            }
-            let range = NSRange(html.startIndex..<html.endIndex, in: html)
-            let scriptURLs = scriptRegex.matches(in: html, range: range).compactMap {
-                Range($0.range, in: html).map { String(html[$0]) }
-            }.reversed()
-            for scriptURL in scriptURLs.prefix(12) {
-                guard let js = await self.getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 8 * 1024 * 1024) else { continue }
-                let jsRange = NSRange(js.startIndex..<js.endIndex, in: js)
-                let match = idRegex.firstMatch(in: js, range: jsRange) ?? queryIdRegex.firstMatch(in: js, range: jsRange)
-                if let match, let idRange = Range(match.range(at: 1), in: js) {
-                    let found = String(js[idRange])
-                    defaults.set(found, forKey: "scClientId")
-                    defaults.set(Date().timeIntervalSince1970, forKey: "scClientIdAt")
-                    return found
-                }
-            }
+        guard let html = await getText("https://soundcloud.com", headers: ["User-Agent": Self.webUA], timeout: 4) else { return nil }
+        if Task.isCancelled { return nil }
+        guard let scriptRegex = try? NSRegularExpression(pattern: #"https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js"#),
+              let idRegex = try? NSRegularExpression(pattern: #"client_id\s*:\s*"([a-zA-Z0-9]{32})""#),
+              let queryIdRegex = try? NSRegularExpression(pattern: #"client_id=([a-zA-Z0-9]{32})"#) else {
             return nil
         }
-        scClientIdTask = task
-        let value = await task.value
-        scClientIdTask = nil
-        return value
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        let scriptURLs = scriptRegex.matches(in: html, range: range).compactMap {
+            Range($0.range, in: html).map { String(html[$0]) }
+        }.reversed()
+        for scriptURL in scriptURLs.prefix(12) {
+            if Task.isCancelled { return nil }
+            guard let js = await getText(scriptURL, headers: ["User-Agent": Self.webUA], maxBytes: 8 * 1024 * 1024, timeout: 4) else { continue }
+            let jsRange = NSRange(js.startIndex..<js.endIndex, in: js)
+            let match = idRegex.firstMatch(in: js, range: jsRange) ?? queryIdRegex.firstMatch(in: js, range: jsRange)
+            if let match, let idRange = Range(match.range(at: 1), in: js) {
+                let found = String(js[idRange])
+                defaults.set(found, forKey: "scClientId")
+                defaults.set(Date().timeIntervalSince1970, forKey: "scClientIdAt")
+                return found
+            }
+        }
+        return nil
     }
 
     private func encode(_ text: String) -> String {
@@ -1922,19 +1921,20 @@ final class ExternalAudio: ObservableObject {
         }
     }
 
-    private func getText(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> String? {
-        await getTextWithStatus(urlString, headers: headers, maxBytes: maxBytes).1
+    private func getText(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024, timeout: TimeInterval? = nil) async -> String? {
+        await getTextWithStatus(urlString, headers: headers, maxBytes: maxBytes, timeout: timeout).1
     }
 
-    private func getTextWithStatus(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> (Int, String?) {
-        let (code, text, _) = await getTextWithFinalURL(urlString, headers: headers, maxBytes: maxBytes)
+    private func getTextWithStatus(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024, timeout: TimeInterval? = nil) async -> (Int, String?) {
+        let (code, text, _) = await getTextWithFinalURL(urlString, headers: headers, maxBytes: maxBytes, timeout: timeout)
         return (code, text)
     }
 
-    private func getTextWithFinalURL(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024) async -> (Int, String?, URL?) {
+    private func getTextWithFinalURL(_ urlString: String, headers: [String: String] = [:], maxBytes: Int = 512 * 1024, timeout: TimeInterval? = nil) async -> (Int, String?, URL?) {
         guard urlString.hasPrefix("https://"), let url = URL(string: urlString) else { return (0, nil, nil) }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
+        if let timeout { req.timeoutInterval = timeout }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
             let (data, response) = try await session.data(for: req)
