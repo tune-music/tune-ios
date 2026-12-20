@@ -1160,7 +1160,14 @@ final class ExternalAudio: ObservableObject {
                     group.addTask {
                         var req = URLRequest(url: seg.url)
                         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-                        let (raw, response) = try await self.session.data(for: req)
+                        let (raw, response): (Data, URLResponse)
+                        if seg.url.host?.lowercased() == "tune-sc-proxy.netlify.app" {
+                            req.setValue("*/*", forHTTPHeaderField: "Accept")
+                            req.timeoutInterval = 15
+                            (raw, response) = try await HTTP11Client.send(req, maxBytes: 8 * 1024 * 1024)
+                        } else {
+                            (raw, response) = try await self.session.data(for: req)
+                        }
                         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                         guard (200..<300).contains(code) else {
                             throw APIError.server("Ошибка загрузки потока")
@@ -1912,7 +1919,14 @@ final class ExternalAudio: ObservableObject {
         req.httpMethod = "GET"
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response): (Data, URLResponse)
+            if url.host?.lowercased() == "tune-sc-proxy.netlify.app" {
+                req.setValue("*/*", forHTTPHeaderField: "Accept")
+                req.timeoutInterval = 15
+                (data, response) = try await HTTP11Client.send(req, maxBytes: maxBytes)
+            } else {
+                (data, response) = try await session.data(for: req)
+            }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code), data.count <= maxBytes else { return nil }
             return data
@@ -1937,7 +1951,14 @@ final class ExternalAudio: ObservableObject {
         if let timeout { req.timeoutInterval = timeout }
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         do {
-            let (data, response) = try await session.data(for: req)
+            let (data, response): (Data, URLResponse)
+            if url.host?.lowercased() == "tune-sc-proxy.netlify.app" {
+                req.setValue("*/*", forHTTPHeaderField: "Accept")
+                req.timeoutInterval = timeout ?? 15
+                (data, response) = try await HTTP11Client.send(req, maxBytes: maxBytes)
+            } else {
+                (data, response) = try await session.data(for: req)
+            }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let finalURL = response.url ?? url
             guard (200..<300).contains(code), data.count <= maxBytes else { return (code, nil, finalURL) }

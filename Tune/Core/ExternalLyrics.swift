@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 /// Синхронный текст песен не только от Яндекса, как в Tune Native: из LRCLIB (открытая база)
 /// и NetEase Cloud Music (много синхронных текстов, в том числе русских).
@@ -487,7 +488,10 @@ enum HTTP11Client {
         let query = url.query.map { "?\($0)" } ?? ""
         var head = "GET \(path)\(query) HTTP/1.1\r\n"
         head += "Host: \(host)\r\n"
-        head += "Accept: application/json\r\n"
+        let hasAccept = request.allHTTPHeaderFields?.keys.contains(where: { $0.lowercased() == "accept" }) ?? false
+        if !hasAccept {
+            head += "Accept: application/json\r\n"
+        }
         head += "Accept-Encoding: identity\r\n"
         head += "Connection: close\r\n"
         for (name, value) in request.allHTTPHeaderFields ?? [:] {
@@ -497,7 +501,17 @@ enum HTTP11Client {
         }
         head += "\r\n"
 
-        let params = url.scheme == "http" ? NWParameters.tcp : NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options())
+        let params: NWParameters
+        if url.scheme == "http" {
+            params = NWParameters.tcp
+        } else {
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        }
+        if !request.allowsCellularAccess {
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         let queue = DispatchQueue(label: "tune.http11")
         let state = TransferState(connection: connection, url: url, maxBytes: maxBytes)
@@ -625,7 +639,7 @@ private final class TransferState: @unchecked Sendable {
     }
 
     private func receiveNext() {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { [weak self] data, _, isComplete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
                 let overflow = self.append(data)
