@@ -477,6 +477,18 @@ private actor HostMemory {
 /// Минимальный HTTP/1.1-клиент поверх NWConnection: без HTTP/2, HTTP/3 и переиспользования
 /// сокетов, которые в некоторых сетях зависают после первых запросов.
 enum HTTP11Client {
+    private static let queuePool: [DispatchQueue] = (0..<8).map { DispatchQueue(label: "tune.http11.\($0)") }
+    private static let queueLock = NSLock()
+    private static var nextQueueIdx = 0
+
+    private static func nextQueue() -> DispatchQueue {
+        queueLock.lock()
+        let q = queuePool[nextQueueIdx % queuePool.count]
+        nextQueueIdx = (nextQueueIdx + 1) % queuePool.count
+        queueLock.unlock()
+        return q
+    }
+
     static func send(_ request: URLRequest, maxBytes: Int) async throws -> (Data, URLResponse) {
         guard let url = request.url, let host = url.host, !host.isEmpty else {
             throw URLError(.badURL)
@@ -513,7 +525,7 @@ enum HTTP11Client {
             params.prohibitedInterfaceTypes = [.cellular]
         }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
-        let queue = DispatchQueue(label: "tune.http11")
+        let queue = nextQueue()
         let state = TransferState(connection: connection, url: url, maxBytes: maxBytes)
 
         return try await withTaskCancellationHandler {
@@ -599,7 +611,7 @@ enum HTTP11Client {
         headers: [String: String],
         start: Int,
         end: Int,
-        timeout: TimeInterval = 8,
+        timeout: TimeInterval = 5,
         allowsCellular: Bool = true,
         retries: Int = 2
     ) async throws -> (Data, HTTPURLResponse) {
@@ -637,7 +649,7 @@ enum HTTP11Client {
         url: URL,
         headers: [String: String],
         chunkSize: Int = 12 * 1024,
-        concurrency: Int = 12,
+        concurrency: Int = 28,
         allowsCellular: Bool = true,
         progress: @escaping (Double) -> Void = { _ in }
     ) async throws -> (Data, HTTPURLResponse) {

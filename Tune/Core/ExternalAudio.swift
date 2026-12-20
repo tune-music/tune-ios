@@ -120,6 +120,7 @@ final class ExternalAudio: ObservableObject {
     private var pinnedFiles: [String: URL] = [:]
     private var optionsCache: [String: (options: [ExternalAudioOption], fetchedAt: Date)] = [:]
     private var negativeCache: [String: Date] = [:]
+    private var hlsPlaylistCache: [String: (text: String, fetchedAt: Date)] = [:]
     private var invidiousHosts: [String] = []
     private var invidiousHostsAt: Date = .distantPast
     private var vkSession: VkSessionRecord?
@@ -186,6 +187,7 @@ final class ExternalAudio: ObservableObject {
         pinnedHits.removeAll()
         optionsCache.removeAll()
         negativeCache.removeAll()
+        hlsPlaylistCache.removeAll()
         activeSources.removeAll()
     }
 
@@ -1126,8 +1128,16 @@ final class ExternalAudio: ObservableObject {
     }
 
     func downloadHlsAudio(m3u8URL: URL, headers: [String: String], to destination: URL) async throws {
-        guard let playlist = await getText(m3u8URL.absoluteString, headers: headers, maxBytes: 1024 * 1024) else {
-            throw APIError.server("Не удалось загрузить поток")
+        let key = m3u8URL.absoluteString
+        let playlist: String
+        if let cached = hlsPlaylistCache[key], Date().timeIntervalSince(cached.fetchedAt) < 60 {
+            playlist = cached.text
+        } else {
+            hlsPlaylistCache.removeValue(forKey: key)
+            guard let fetched = await getText(key, headers: headers, maxBytes: 1024 * 1024) else {
+                throw APIError.server("Не удалось загрузить поток")
+            }
+            playlist = fetched
         }
         let segments = Self.parseHlsSegments(playlist, baseURL: m3u8URL)
         guard !segments.isEmpty else { throw APIError.server("Пустой аудиопоток") }
@@ -1216,103 +1226,72 @@ final class ExternalAudio: ObservableObject {
         to destination: URL
     ) async throws {
         let chunkSize = 12 * 1024
-        let concurrency = 12
-        var firstChunks = Array<Data>(repeating: Data(), count: segments.count)
-        var totalSizes = Array<Int>(repeating: 0, count: segments.count)
-
-        let phase1Limit = min(concurrency, segments.count)
-        try await withThrowingTaskGroup(of: (Int, Data, Int).self) { group in
-            var nextIdx = 0
-            for _ in 0..<phase1Limit {
-                let idx = nextIdx
-                let segURL = segments[idx].url
-                nextIdx += 1
-                group.addTask {
-                    let (data, resp) = try await HTTP11Client.sendRangeChunk(
-                        segURL,
-                        headers: headers,
-                        start: 0,
-                        end: chunkSize - 1
-                    )
-                    let total = resp.statusCode == 206
-                        ? (HTTP11Client.parseContentRangeTotal(resp.value(forHTTPHeaderField: "Content-Range")) ?? data.count)
-                        : data.count
-                    return (idx, data, total)
-                }
-            }
-            while let (idx, data, total) = try await group.next() {
-                firstChunks[idx] = data
-                totalSizes[idx] = total
-                if nextIdx < segments.count {
-                    let nIdx = nextIdx
-                    let segURL = segments[nIdx].url
-                    nextIdx += 1
-                    group.addTask {
-                        let (nextData, resp) = try await HTTP11Client.sendRangeChunk(
-                            segURL,
-                            headers: headers,
-                            start: 0,
-                            end: chunkSize - 1
-                        )
-                        let nextTotal = resp.statusCode == 206
-                            ? (HTTP11Client.parseContentRangeTotal(resp.value(forHTTPHeaderField: "Content-Range")) ?? nextData.count)
-                            : nextData.count
-                        return (nIdx, nextData, nextTotal)
-                    }
-                }
-            }
-        }
+        let concurrency = 28
 
         struct ChunkJob: Sendable {
             let segIdx: Int
             let start: Int
             let end: Int
-        }
-        var jobs: [ChunkJob] = []
-        var segmentParts: [[(Int, Data)]] = firstChunks.map { [(0, $0)] }
-        for idx in segments.indices {
-            var offset = firstChunks[idx].count
-            let total = totalSizes[idx]
-            while offset < total {
-                let end = min(offset + chunkSize - 1, total - 1)
-                jobs.append(ChunkJob(segIdx: idx, start: offset, end: end))
-                offset = end + 1
-            }
+            let isFirst: Bool
         }
 
-        if !jobs.isEmpty {
-            let phase2Limit = min(concurrency, jobs.count)
-            try await withThrowingTaskGroup(of: (Int, Int, Data).self) { group in
-                var nextIdx = 0
-                for _ in 0..<phase2Limit {
-                    let job = jobs[nextIdx]
+        var pending: [ChunkJob] = segments.indices.map {
+            ChunkJob(segIdx: $0, start: 0, end: chunkSize - 1, isFirst: true)
+        }
+        var pendingIdx = 0
+        var active = 0
+        var segmentParts = Array<[(Int, Data)]>(repeating: [], count: segments.count)
+        var totalSizes = Array<Int>(repeating: 0, count: segments.count)
+
+        try await withThrowingTaskGroup(of: (Int, Int, Bool, Data, Int?).self) { group in
+            while active < concurrency && pendingIdx < pending.count {
+                let job = pending[pendingIdx]
+                let segURL = segments[job.segIdx].url
+                pendingIdx += 1
+                active += 1
+                group.addTask {
+                    let (data, resp) = try await HTTP11Client.sendRangeChunk(
+                        segURL,
+                        headers: headers,
+                        start: job.start,
+                        end: job.end
+                    )
+                    let totalOpt = job.isFirst && resp.statusCode == 206
+                        ? HTTP11Client.parseContentRangeTotal(resp.value(forHTTPHeaderField: "Content-Range"))
+                        : nil
+                    return (job.segIdx, job.start, job.isFirst, data, totalOpt)
+                }
+            }
+
+            while let (segIdx, start, isFirst, data, totalOpt) = try await group.next() {
+                active -= 1
+                segmentParts[segIdx].append((start, data))
+                if isFirst {
+                    let total = totalOpt ?? data.count
+                    totalSizes[segIdx] = max(data.count, total)
+                    var offset = data.count
+                    while offset < total {
+                        let end = min(offset + chunkSize - 1, total - 1)
+                        pending.append(ChunkJob(segIdx: segIdx, start: offset, end: end, isFirst: false))
+                        offset = end + 1
+                    }
+                }
+                while active < concurrency && pendingIdx < pending.count {
+                    let job = pending[pendingIdx]
                     let segURL = segments[job.segIdx].url
-                    nextIdx += 1
+                    pendingIdx += 1
+                    active += 1
                     group.addTask {
-                        let (chunk, _) = try await HTTP11Client.sendRangeChunk(
+                        let (nextData, nextResp) = try await HTTP11Client.sendRangeChunk(
                             segURL,
                             headers: headers,
                             start: job.start,
                             end: job.end
                         )
-                        return (job.segIdx, job.start, chunk)
-                    }
-                }
-                while let (segIdx, start, chunk) = try await group.next() {
-                    segmentParts[segIdx].append((start, chunk))
-                    if nextIdx < jobs.count {
-                        let job = jobs[nextIdx]
-                        let segURL = segments[job.segIdx].url
-                        nextIdx += 1
-                        group.addTask {
-                            let (nextChunk, _) = try await HTTP11Client.sendRangeChunk(
-                                segURL,
-                                headers: headers,
-                                start: job.start,
-                                end: job.end
-                            )
-                            return (job.segIdx, job.start, nextChunk)
-                        }
+                        let nextTotalOpt = job.isFirst && nextResp.statusCode == 206
+                            ? HTTP11Client.parseContentRangeTotal(nextResp.value(forHTTPHeaderField: "Content-Range"))
+                            : nil
+                        return (job.segIdx, job.start, job.isFirst, nextData, nextTotalOpt)
                     }
                 }
             }
@@ -1328,7 +1307,7 @@ final class ExternalAudio: ObservableObject {
         for idx in segments.indices {
             let seg = segments[idx]
             let sorted = segmentParts[idx].sorted { $0.0 < $1.0 }
-            var raw = Data(capacity: max(firstChunks[idx].count, totalSizes[idx]))
+            var raw = Data(capacity: max(1, totalSizes[idx]))
             for (_, part) in sorted { raw.append(part) }
             let chunk: Data
             if let key = seg.keyURL.flatMap({ keys[$0] }) {
@@ -1824,8 +1803,8 @@ final class ExternalAudio: ObservableObject {
 
             if transcoding.isHls {
                 if let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024, timeout: 5),
-                   let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).first,
-                   (await probeStream(probeURL, headers: headers)).ok {
+                   !Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).isEmpty {
+                    hlsPlaylistCache[streamStr] = (m3u8, Date())
                     return ExternalAudioHit(
                         source: .soundCloud,
                         url: streamURL,
