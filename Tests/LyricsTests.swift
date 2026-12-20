@@ -267,6 +267,12 @@ struct LyricsTests {
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
         let (chunkedBody, chunkedResp) = try HTTP11Client.parseResponse(Data(chunked.utf8), url: url)
         assertCheck(chunkedResp.statusCode == 200 && String(data: chunkedBody, encoding: .utf8) == "hello world", "Chunked HTTP/1.1 response parse failed")
+
+        assertCheck(HTTP11Client.parseContentRangeTotal("bytes 0-12287/202465") == 202465, "Content-Range total parse failed")
+        assertCheck(HTTP11Client.parseContentRangeTotal("bytes 0-1/*") == nil, "Unknown Content-Range total should return nil")
+        assertCheck(HTTP11Client.isSoundCloudMediaHost(URL(string: "https://playback.media-streaming.soundcloud.cloud/a/b.m4s")), "CloudFront SC host must match")
+        assertCheck(HTTP11Client.isSoundCloudMediaHost(URL(string: "https://cf-media.sndcdn.com/x.mp3")), "sndcdn host must match")
+        assertCheck(!HTTP11Client.isSoundCloudMediaHost(URL(string: "https://tune-sc-proxy.netlify.app/sc/hls")), "Netlify host must not match SC media host")
     }
 
     private static func testLiveNetEase() async throws {

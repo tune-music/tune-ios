@@ -143,6 +143,29 @@ enum TrackFiles {
     }
 
     private static func fetch(_ request: URLRequest, background: Bool, progress: @escaping (Double) -> Void) async throws -> (URL, URLResponse) {
+        if let url = request.url, HTTP11Client.isSoundCloudMediaHost(url) {
+            let headers = request.allHTTPHeaderFields ?? [:]
+            let (data, response) = try await HTTP11Client.downloadChunked(
+                url: url,
+                headers: headers,
+                allowsCellular: request.allowsCellularAccess,
+                progress: progress
+            )
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try data.write(to: temp, options: .atomic)
+            return (temp, response)
+        }
+        if request.url?.host?.lowercased() == "tune-sc-proxy.netlify.app" {
+            var http1Req = request
+            if http1Req.value(forHTTPHeaderField: "Accept") == nil {
+                http1Req.setValue("*/*", forHTTPHeaderField: "Accept")
+            }
+            let (data, response) = try await HTTP11Client.send(http1Req, maxBytes: 48 * 1024 * 1024)
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try data.write(to: temp, options: .atomic)
+            progress(1)
+            return (temp, response)
+        }
         if background {
             do {
                 return try await BackgroundFetcher.shared.download(request, progress: progress)
