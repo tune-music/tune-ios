@@ -1671,31 +1671,16 @@ final class ExternalAudio: ObservableObject {
             let resolveURL = "\(Self.scProxyBase)/sc/resolve?url=\(encode(transcoding.url))\(authQuery)"
             guard let resolved = await getJSON(resolveURL, headers: headers),
                   let streamStr = resolved["url"].string,
-                  streamStr.hasPrefix("https://") else { continue }
+                  streamStr.hasPrefix("https://"),
+                  let streamURL = URL(string: streamStr) else { continue }
 
-            if transcoding.isHls && transcoding.priority <= 3 {
-                guard let hlsURL = URL(string: scProxyHlsURL(base: Self.scProxyBase, streamURL: streamStr)) else { continue }
-                return ExternalAudioHit(
-                    source: .soundCloud,
-                    url: hlsURL,
-                    headers: headers,
-                    title: candidate.title,
-                    artist: candidate.artist,
-                    durationMs: candidate.durationMs,
-                    isHls: false,
-                    supportsRange: false,
-                    fetchedAt: Date()
-                )
-            } else if transcoding.isHls {
-                let proxiedM3u8Str = scProxyMediaURL(base: Self.scProxyBase, mediaURL: streamStr, rewrite: true)
-                guard let proxiedM3u8URL = URL(string: proxiedM3u8Str),
-                      let m3u8 = await getText(proxiedM3u8Str, headers: headers, maxBytes: 1024 * 1024),
-                      let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: proxiedM3u8URL).first else { continue }
-                let probe = await probeStream(probeURL, headers: headers)
-                if probe.ok {
+            if transcoding.isHls {
+                if let m3u8 = await getText(streamStr, headers: headers, maxBytes: 1024 * 1024, timeout: 5),
+                   let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: streamURL).first,
+                   (await probeStream(probeURL, headers: headers)).ok {
                     return ExternalAudioHit(
                         source: .soundCloud,
-                        url: proxiedM3u8URL,
+                        url: streamURL,
                         headers: headers,
                         title: candidate.title,
                         artist: candidate.artist,
@@ -1705,7 +1690,54 @@ final class ExternalAudio: ObservableObject {
                         fetchedAt: Date()
                     )
                 }
+                if transcoding.priority <= 3 {
+                    guard let hlsURL = URL(string: scProxyHlsURL(base: Self.scProxyBase, streamURL: streamStr)) else { continue }
+                    return ExternalAudioHit(
+                        source: .soundCloud,
+                        url: hlsURL,
+                        headers: headers,
+                        title: candidate.title,
+                        artist: candidate.artist,
+                        durationMs: candidate.durationMs,
+                        isHls: false,
+                        supportsRange: false,
+                        fetchedAt: Date()
+                    )
+                } else {
+                    let proxiedM3u8Str = scProxyMediaURL(base: Self.scProxyBase, mediaURL: streamStr, rewrite: true)
+                    guard let proxiedM3u8URL = URL(string: proxiedM3u8Str),
+                          let m3u8 = await getText(proxiedM3u8Str, headers: headers, maxBytes: 1024 * 1024),
+                          let probeURL = Self.parseHlsStreamURLs(m3u8, baseURL: proxiedM3u8URL).first else { continue }
+                    let probe = await probeStream(probeURL, headers: headers)
+                    if probe.ok {
+                        return ExternalAudioHit(
+                            source: .soundCloud,
+                            url: proxiedM3u8URL,
+                            headers: headers,
+                            title: candidate.title,
+                            artist: candidate.artist,
+                            durationMs: candidate.durationMs,
+                            isHls: true,
+                            supportsRange: true,
+                            fetchedAt: Date()
+                        )
+                    }
+                }
             } else {
+                let directProbe = await probeStream(streamURL, headers: headers)
+                if directProbe.ok {
+                    return ExternalAudioHit(
+                        source: .soundCloud,
+                        url: streamURL,
+                        headers: headers,
+                        title: candidate.title,
+                        artist: candidate.artist,
+                        durationMs: candidate.durationMs,
+                        isHls: false,
+                        supportsRange: directProbe.supportsRange,
+                        fetchedAt: Date()
+                    )
+                }
                 guard let proxiedMediaURL = URL(string: scProxyMediaURL(base: Self.scProxyBase, mediaURL: streamStr, rewrite: false)) else { continue }
                 return ExternalAudioHit(
                     source: .soundCloud,
