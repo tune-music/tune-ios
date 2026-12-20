@@ -578,6 +578,142 @@ enum HTTP11Client {
         }
         return out
     }
+
+    static func isSoundCloudMediaHost(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return false }
+        return host == "sndcdn.com"
+            || host.hasSuffix(".sndcdn.com")
+            || host == "soundcloud.cloud"
+            || host.hasSuffix(".soundcloud.cloud")
+    }
+
+    static func parseContentRangeTotal(_ header: String?) -> Int? {
+        guard let header, let slash = header.lastIndex(of: "/") else { return nil }
+        let raw = header[header.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty, raw != "*", let total = Int(raw), total >= 0 else { return nil }
+        return total
+    }
+
+    static func sendRangeChunk(
+        _ url: URL,
+        headers: [String: String],
+        start: Int,
+        end: Int,
+        timeout: TimeInterval = 8,
+        allowsCellular: Bool = true,
+        retries: Int = 2
+    ) async throws -> (Data, HTTPURLResponse) {
+        var lastError: Error = URLError(.badServerResponse)
+        for attempt in 0...retries {
+            if Task.isCancelled { throw CancellationError() }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = timeout
+            req.allowsCellularAccess = allowsCellular
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            if req.value(forHTTPHeaderField: "Accept") == nil {
+                req.setValue("*/*", forHTTPHeaderField: "Accept")
+            }
+            req.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            do {
+                let (data, response) = try await send(req, maxBytes: max(64 * 1024, end - start + 4096))
+                guard let http = response as? HTTPURLResponse,
+                      http.statusCode == 200 || http.statusCode == 206 else {
+                    throw URLError(.badServerResponse)
+                }
+                return (data, http)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                lastError = error
+                if attempt < retries {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+            }
+        }
+        throw lastError
+    }
+
+    static func downloadChunked(
+        url: URL,
+        headers: [String: String],
+        chunkSize: Int = 12 * 1024,
+        concurrency: Int = 12,
+        allowsCellular: Bool = true,
+        progress: @escaping (Double) -> Void = { _ in }
+    ) async throws -> (Data, HTTPURLResponse) {
+        let (firstData, firstResp) = try await sendRangeChunk(
+            url,
+            headers: headers,
+            start: 0,
+            end: chunkSize - 1,
+            allowsCellular: allowsCellular
+        )
+        let total = firstResp.statusCode == 206
+            ? parseContentRangeTotal(firstResp.value(forHTTPHeaderField: "Content-Range"))
+            : nil
+        guard firstResp.statusCode == 206, let total, firstData.count < total else {
+            progress(1)
+            return (firstData, firstResp)
+        }
+
+        var ranges: [(Int, Int)] = []
+        var offset = firstData.count
+        while offset < total {
+            let end = min(offset + chunkSize - 1, total - 1)
+            ranges.append((offset, end))
+            offset = end + 1
+        }
+
+        var parts: [(Int, Data)] = [(0, firstData)]
+        parts.reserveCapacity(ranges.count + 1)
+        var received = firstData.count
+        progress(Double(received) / Double(total))
+
+        let workerLimit = min(max(1, concurrency), ranges.count)
+        try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var nextIdx = 0
+            for _ in 0..<workerLimit {
+                let (start, end) = ranges[nextIdx]
+                nextIdx += 1
+                group.addTask {
+                    let (chunk, _) = try await sendRangeChunk(
+                        url,
+                        headers: headers,
+                        start: start,
+                        end: end,
+                        allowsCellular: allowsCellular
+                    )
+                    return (start, chunk)
+                }
+            }
+            while let (start, chunk) = try await group.next() {
+                parts.append((start, chunk))
+                received += chunk.count
+                progress(min(1, Double(received) / Double(total)))
+                if nextIdx < ranges.count {
+                    let (nextStart, nextEnd) = ranges[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let (nextChunk, _) = try await sendRangeChunk(
+                            url,
+                            headers: headers,
+                            start: nextStart,
+                            end: nextEnd,
+                            allowsCellular: allowsCellular
+                        )
+                        return (nextStart, nextChunk)
+                    }
+                }
+            }
+        }
+
+        parts.sort { $0.0 < $1.0 }
+        var merged = Data(capacity: total)
+        for (_, chunk) in parts {
+            merged.append(chunk)
+        }
+        return (merged, firstResp)
+    }
 }
 
 private final class TransferState: @unchecked Sendable {
@@ -587,6 +723,8 @@ private final class TransferState: @unchecked Sendable {
     private let maxBytes: Int
     private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
     private var buffer = Data()
+    private var expectedTotalBytes: Int?
+    private var headerChecked = false
     private var timer: DispatchSourceTimer?
     private var done = false
 
@@ -647,6 +785,10 @@ private final class TransferState: @unchecked Sendable {
                     self.finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
                     return
                 }
+                if self.hasExpectedBytes() {
+                    self.completeFromBuffer()
+                    return
+                }
             }
             if let error {
                 if self.hasCompleteResponse() {
@@ -668,7 +810,35 @@ private final class TransferState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         buffer.append(data)
+        if !headerChecked, let range = buffer.range(of: Data([13, 10, 13, 10])) {
+            headerChecked = true
+            let headerData = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
+            if let headerText = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .ascii) {
+                var isChunked = false
+                var contentLength: Int?
+                for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+                    guard let colon = line.firstIndex(of: ":") else { continue }
+                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if name == "transfer-encoding", value.lowercased().contains("chunked") {
+                        isChunked = true
+                    } else if name == "content-length", let len = Int(value), len >= 0 {
+                        contentLength = len
+                    }
+                }
+                if !isChunked, let contentLength {
+                    expectedTotalBytes = range.upperBound + contentLength
+                }
+            }
+        }
         return buffer.count > maxBytes + 16 * 1024
+    }
+
+    private func hasExpectedBytes() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expectedTotalBytes else { return false }
+        return buffer.count >= expectedTotalBytes
     }
 
     private func hasCompleteResponse() -> Bool {
