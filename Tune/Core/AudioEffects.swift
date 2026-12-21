@@ -159,6 +159,7 @@ final class AudioEffects {
     private let meterLock = NSLock()
     private var meterLevel: Float = 0
     private var meterBass: Float = 0
+    private var meterBeat: Float = 0
     private var meterUpdated: CFAbsoluteTime = 0
     private let profileLock = NSLock()
     private var profileTrackId: String?
@@ -253,10 +254,11 @@ final class AudioEffects {
         return settings
     }
 
-    fileprivate func publishMeter(level: Float, bass: Float) {
+    fileprivate func publishMeter(level: Float, bass: Float, beat: Float) {
         guard meterLock.try() else { return }
         meterLevel = level
         meterBass = bass
+        meterBeat = beat
         meterUpdated = CFAbsoluteTimeGetCurrent()
         meterLock.unlock()
     }
@@ -269,6 +271,17 @@ final class AudioEffects {
         meterLock.unlock()
         let live = (CFAbsoluteTimeGetCurrent() - updated) < 0.18
         return live ? (Double(level), Double(bass), true) : (0, 0, false)
+    }
+
+    func currentReactiveMeter() -> (level: Double, bass: Double, beat: Double, live: Bool) {
+        meterLock.lock()
+        let level = meterLevel
+        let bass = meterBass
+        let beat = meterBeat
+        let updated = meterUpdated
+        meterLock.unlock()
+        let live = (CFAbsoluteTimeGetCurrent() - updated) < 0.22
+        return live ? (Double(level), Double(bass), Double(beat), true) : (0, 0, 0, false)
     }
 
     @MainActor
@@ -520,6 +533,9 @@ final class AudioEffects {
         private var activeBands: UInt16 = 0
         private var meterBassLP: Float = 0
         private var meterBassAlpha: Float = 0.08
+        private var meterSlowBass: Float = 0
+        private var meterSlowLevel: Float = 0
+        private var meterBeatEnv: Float = 0
         private var activeProfileId: String?
         private var profileAnalyzer: StreamingAudioAnalyzer?
         private var profileSaved = false
@@ -546,6 +562,9 @@ final class AudioEffects {
             hapticAnalyzer = HapticBeatAnalyzer(rate: rate)
             mono = Array(repeating: 0, count: max(0, maxFrames))
             meterBassLP = 0
+            meterSlowBass = 0
+            meterSlowLevel = 0
+            meterBeatEnv = 0
             meterBassAlpha = min(0.5, 2 * Float.pi * 140 / max(8_000, rate))
             configure(effects.snapshot() ?? current)
         }
@@ -600,6 +619,9 @@ final class AudioEffects {
                 hapticAnalyzer?.reset()
                 fallbackStreamSec = 0
                 meterBassLP = 0
+                meterSlowBass = 0
+                meterSlowLevel = 0
+                meterBeatEnv = 0
             }
             if let settings = effects.snapshot(), settings != current {
                 if settings.gains != current.gains || settings.eqEnabled != current.eqEnabled {
@@ -735,14 +757,24 @@ final class AudioEffects {
             let samples = raw.assumingMemoryBound(to: Float.self)
             let available = min(frames, Int(first.mDataByteSize) / (count * MemoryLayout<Float>.stride))
             guard available > 0 else { return }
+            let secondRaw: UnsafeMutablePointer<Float>? = (count == 1 && buffers.count >= 2 && buffers[1].mNumberChannels >= 1)
+                ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
+                : nil
             let strideStep = 4
             var sumSq: Float = 0
             var bassSq: Float = 0
             var counted = 0
             var frame = 0
             while frame < available {
-                let base = frame * count
-                let sample = count >= 2 ? (samples[base] + samples[base + 1]) * 0.5 : samples[base]
+                let sample: Float
+                if count >= 2 {
+                    let base = frame * count
+                    sample = (samples[base] + samples[base + 1]) * 0.5
+                } else if let second = secondRaw {
+                    sample = (samples[frame] + second[frame]) * 0.5
+                } else {
+                    sample = samples[frame]
+                }
                 sumSq += sample * sample
                 meterBassLP += (sample - meterBassLP) * meterBassAlpha
                 bassSq += meterBassLP * meterBassLP
@@ -754,7 +786,13 @@ final class AudioEffects {
             let bassRms = sqrtf(bassSq / Float(counted))
             let level = min(1, powf(min(1, rms * 3.4), 0.78))
             let bass = min(1, powf(min(1, bassRms * 4.2), 0.85))
-            effects.publishMeter(level: level, bass: bass)
+            let bassFlux = max(0, bass - meterSlowBass * 1.10 - 0.035)
+            let levelFlux = max(0, level - meterSlowLevel * 1.10 - 0.035)
+            let rawBeat = min(1, bassFlux * 3.0 + levelFlux * 1.7)
+            meterBeatEnv = max(rawBeat, meterBeatEnv * 0.72)
+            meterSlowBass += (bass - meterSlowBass) * 0.14
+            meterSlowLevel += (level - meterSlowLevel) * 0.14
+            effects.publishMeter(level: level, bass: bass, beat: meterBeatEnv)
         }
 
         private func analyzeProfile(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int) {

@@ -307,9 +307,23 @@ final class Player: NSObject, ObservableObject {
         if now.color != color { now.color = color }
     }
 
+    private var needsAudioTap: Bool {
+        sound.needsAudioMix || ThemeManager.shared.needsAudioMeter
+    }
+
     func audioMeter() -> (level: Double, bass: Double, live: Bool) {
         guard isPlaying && av.timeControlStatus == .playing else { return (0, 0, false) }
         return audioEffects.currentMeter()
+    }
+
+    func reactiveAudioMeter() -> (level: Double, bass: Double, beat: Double, live: Bool) {
+        guard isPlaying && av.timeControlStatus == .playing else { return (0, 0, 0, false) }
+        return audioEffects.currentReactiveMeter()
+    }
+
+    func refreshAudioTapIfNeeded() {
+        guard needsAudioTap else { return }
+        prepareEffectsForStream(notify: false)
     }
 
     func ynisonPlayback() -> YnisonProtocol.Playback {
@@ -521,7 +535,7 @@ final class Player: NSObject, ObservableObject {
         // Следующий трек уже лежит в запасном проигрывателе: меняем их местами.
         if version == nil, !viaFile, resume == nil, let ready = preloaded, ready.id == track.id,
            spare.currentItem === ready.item, ready.item.status != .failed, spare.status != .failed,
-           !sound.needsAudioMix || ready.item.audioMix != nil {
+           !needsAudioTap || ready.item.audioMix != nil {
             preloaded = nil
             audibleVersion = ready.version
             fromPreload = true
@@ -661,7 +675,7 @@ final class Player: NSObject, ObservableObject {
             throw error
         }
         ExternalAudio.shared.clearActive(track.id)
-        if !source.needsFile, !viaFile, !sound.needsAudioMix, let url = source.urls.first {
+        if !source.needsFile, !viaFile, !needsAudioTap, let url = source.urls.first {
             let asset = AVURLAsset(url: url, options: ["AVURLAssetOutOfBandMIMETypeKey": source.mime])
             let item = AVPlayerItem(asset: asset)
             item.audioTimePitchAlgorithm = sound.pitchAlgorithm
@@ -731,7 +745,7 @@ final class Player: NSObject, ObservableObject {
             if spare.rate > 0 { spare.rate = sound.speed }
             refreshNowPlaying()
         }
-        guard sound.needsAudioMix else {
+        guard needsAudioTap else {
             effectsTask?.cancel()
             effectsTask = nil
             return
@@ -739,16 +753,16 @@ final class Player: NSObject, ObservableObject {
         prepareEffectsForStream()
     }
 
-    private func prepareEffectsForStream() {
+    private func prepareEffectsForStream(notify: Bool = true) {
         guard effectsTask == nil, streamed, let track = current, let item = av.currentItem,
               item.audioMix == nil, !Settings.offlineMode else { return }
         let turn = generation
-        Session.shared.show("Загружаем трек для эффектов")
+        if notify { Session.shared.show("Загружаем трек для эффектов") }
         effectsTask = Task { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.makeItem(track, viaFile: true)
-                guard !Task.isCancelled, turn == self.generation, self.sound.needsAudioMix else { return }
+                guard !Task.isCancelled, turn == self.generation, self.needsAudioTap else { return }
                 self.effectsTask = nil
                 let position = self.progress.position
                 self.endCurrent(.skipped)
@@ -756,7 +770,7 @@ final class Player: NSObject, ObservableObject {
             } catch {
                 guard !Task.isCancelled, turn == self.generation else { return }
                 self.effectsTask = nil
-                Session.shared.show("Не удалось загрузить трек для эффектов")
+                if notify { Session.shared.show("Не удалось загрузить трек для эффектов") }
             }
         }
     }
@@ -842,7 +856,7 @@ final class Player: NSObject, ObservableObject {
         if #available(iOS 18.0, *), resolvedIsrc?.trackId != track.id, isrcTask == nil {
             loadIsrc(for: track)
         }
-        if sound.needsAudioMix { prepareEffectsForStream() }
+        if needsAudioTap { prepareEffectsForStream(notify: sound.needsAudioMix) }
         let report = started.report(position: 0, first: true)
         let session = wave
         Task.detached(priority: .utility) {

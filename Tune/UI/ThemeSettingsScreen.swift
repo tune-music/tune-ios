@@ -10,18 +10,26 @@ struct ThemeSettingsScreen: View {
     private var editResolved: ResolvedPageTheme { manager.resolve(editPage) }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                phonePreview
-                scopePicker
-                themeListSection
-                slidersSection
-                effectsSection
-                resetSection
+        Form {
+            Section {
+                VStack(spacing: 14) {
+                    phonePreview
+                    scopePicker
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+
+            themePickerSection
+            parametersSection
+            effectsSection
+            resetSection
         }
+        .scrollContentBackground(.hidden)
         .themedScreenBackground(.details)
         .navigationTitle("Темы оформления")
         .navigationBarTitleDisplayMode(.inline)
@@ -59,7 +67,7 @@ struct ThemeSettingsScreen: View {
                         RoundedRectangle(cornerRadius: 31, style: .continuous)
                             .stroke(Color(white: 0.28), lineWidth: 1.5)
                     )
-                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+                    .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
             )
             VStack(spacing: 2) {
                 Text("\(previewPage.title) · \(resolved.skin.title)")
@@ -70,7 +78,297 @@ struct ThemeSettingsScreen: View {
                     .foregroundStyle(Theme.dim)
             }
         }
-        .padding(.top, 4)
+    }
+
+    private var scopePicker: some View {
+        ScrollViewReader { _ in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    scopeChip(nil, title: "Общая")
+                    ForEach(ThemePage.allCases) { page in
+                        scopeChip(page, title: page.title)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 2)
+            }
+            .id("themeScopeScroll")
+        }
+    }
+
+    private func scopeChip(_ scope: ThemePage?, title: String) -> some View {
+        let active = selectedScope == scope
+        return Button {
+            selectedScope = scope
+        } label: {
+            Text(title)
+                .font(.scaled(size: 14, weight: .semibold))
+                .foregroundStyle(active ? Color.black : Theme.text)
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .background {
+                    if active {
+                        Capsule().fill(Theme.accent)
+                    } else {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+                            )
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .id(scope?.rawValue ?? "global")
+    }
+
+    private var themePickerSection: some View {
+        Section {
+            if let page = selectedScope {
+                let inheriting = manager.state.config(for: page).skinOverride == nil
+                Button {
+                    manager.updatePage(page) { $0.skinOverride = nil }
+                    player.refreshAudioTapIfNeeded()
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Как общая (\(manager.state.globalSkin.title))")
+                                .font(.scaled(size: 16, weight: inheriting ? .semibold : .regular))
+                                .foregroundStyle(Theme.text)
+                            Text("Следовать общему выбору темы")
+                                .font(.scaled(size: 12))
+                                .foregroundStyle(Theme.dim)
+                        }
+                        Spacer()
+                        if inheriting {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.accentText)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(TuneSkin.allCases) { skin in
+                let isSelected = selectedScope == nil
+                    ? manager.state.globalSkin == skin
+                    : manager.state.config(for: selectedScope!).skinOverride == skin
+                Button {
+                    if let page = selectedScope {
+                        manager.updatePage(page) { $0.skinOverride = skin }
+                    } else {
+                        manager.setGlobalSkin(skin)
+                    }
+                    player.refreshAudioTapIfNeeded()
+                } label: {
+                    HStack(spacing: 12) {
+                        skinThumbnail(skin)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(skin.spec.accentColor))
+                                    .frame(width: 8, height: 8)
+                                Text(skin.title)
+                                    .font(.scaled(size: 16, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(Theme.text)
+                                    .lineLimit(1)
+                            }
+                            Text(skin.subtitle)
+                                .font(.scaled(size: 12))
+                                .foregroundStyle(Theme.dim)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 6)
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Theme.accentText)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Text(selectedScope == nil ? "Общая тема" : "Тема: \(selectedScope!.title)")
+        } footer: {
+            Text(selectedScope == nil
+                 ? "На главной и в плеере фон ярче, а на поиске, коллекции и в списках — спокойнее. Каждую страницу можно настроить отдельно."
+                 : "Настройки действуют только для раздела «\(selectedScope!.title)».")
+        }
+    }
+
+    private func skinThumbnail(_ skin: TuneSkin) -> some View {
+        ZStack {
+            if let asset = skin.spec.posterAsset {
+                Image(asset)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                LinearGradient(
+                    colors: [Color(white: 0.22), Color(white: 0.06)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            }
+            if let fg = skin.spec.foregroundAsset {
+                Image(fg)
+                    .resizable()
+                    .scaledToFill()
+            }
+        }
+        .frame(width: 36, height: 54)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Theme.text.opacity(0.14), lineWidth: 0.5)
+        )
+    }
+
+    private var parametersSection: some View {
+        Section(selectedScope == nil ? "Параметры главной страницы" : "Параметры · \(editPage.title)") {
+            sliderRow("Выраженность фона", value: Binding(
+                get: { editConfig.intensity },
+                set: { v in manager.updatePage(editPage) { $0.intensity = v } }
+            ), range: 0...1)
+            sliderRow("Затемнение", value: Binding(
+                get: { editConfig.dim },
+                set: { v in manager.updatePage(editPage) { $0.dim = v } }
+            ), range: 0...0.95)
+            sliderRow("Размытие фона", value: Binding(
+                get: { editConfig.blur },
+                set: { v in manager.updatePage(editPage) { $0.blur = v } }
+            ), range: 0...1)
+            sliderRow("Глубина параллакса", value: Binding(
+                get: { editConfig.parallax },
+                set: { v in manager.updatePage(editPage) { $0.parallax = v } }
+            ), range: 0...1)
+        }
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text(title)
+                    .font(.scaled(size: 16))
+                    .foregroundStyle(Theme.text)
+                Spacer()
+                Text("\(Int((value.wrappedValue * 100).rounded()))%")
+                    .font(.system(size: 15, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Theme.dim)
+            }
+            Slider(value: value, in: range)
+                .tint(Theme.accentText)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var effectsSection: some View {
+        Section("Эффекты") {
+            Toggle(isOn: Binding(
+                get: { editConfig.particles },
+                set: { v in manager.updatePage(editPage) { $0.particles = v } }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(editResolved.spec.particlesLabel)
+                        .font(.scaled(size: 16))
+                    if !editResolved.spec.particlesSubtitle.isEmpty {
+                        Text(editResolved.spec.particlesSubtitle)
+                            .font(.scaled(size: 12))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
+            }
+            .tint(Theme.accentText)
+
+            if editResolved.spec.hasLiveVideo {
+                Toggle(isOn: Binding(
+                    get: { editConfig.liveVideo },
+                    set: { enabled in
+                        manager.updatePage(editPage) { $0.liveVideo = enabled }
+                        if enabled && !manager.isAquariumVideoReady {
+                            manager.ensureAquariumVideo()
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Живой видеофон")
+                            .font(.scaled(size: 16))
+                        Text(videoStatusText)
+                            .font(.scaled(size: 12))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
+                .tint(Theme.accentText)
+            }
+
+            if editResolved.spec.eyesReactive {
+                Toggle(isOn: Binding(
+                    get: { editConfig.reactive },
+                    set: { v in
+                        manager.updatePage(editPage) { $0.reactive = v }
+                        if v {
+                            player.refreshAudioTapIfNeeded()
+                        }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Сияние глаз под музыку")
+                            .font(.scaled(size: 16))
+                        Text("Пульсация глаз под ритм трека")
+                            .font(.scaled(size: 12))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
+                .tint(Theme.accentText)
+            }
+
+            if editPage == .player {
+                Toggle(isOn: Binding(
+                    get: { editConfig.overrideVideoCover },
+                    set: { v in manager.updatePage(.player) { $0.overrideVideoCover = v } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Поверх видеообложки")
+                            .font(.scaled(size: 16))
+                        Text("Показывать фон темы даже когда у трека есть видеообложка")
+                            .font(.scaled(size: 12))
+                            .foregroundStyle(Theme.dim)
+                    }
+                }
+                .tint(Theme.accentText)
+            }
+        }
+    }
+
+    private var videoStatusText: String {
+        switch manager.aquariumVideoState {
+        case .ready: return "Видео Aquarium загружено"
+        case .downloading(let pct): return "Скачивается: \(pct)%"
+        case .failed(let msg): return msg
+        case .idle: return "Догружается один раз при включении"
+        }
+    }
+
+    private var resetSection: some View {
+        Section {
+            if let page = selectedScope {
+                Button("Сбросить страницу «\(page.title)»") {
+                    manager.resetPage(page)
+                    player.refreshAudioTapIfNeeded()
+                }
+                .foregroundStyle(Theme.accentText)
+            }
+            Button("Сбросить все настройки тем", role: .destructive) {
+                manager.resetAll()
+                player.refreshAudioTapIfNeeded()
+            }
+        }
     }
 
     @ViewBuilder
@@ -93,6 +391,8 @@ struct ThemeSettingsScreen: View {
                     Text("Моя волна")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(fg)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, alignment: .center)
                     Text("Слушать")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.black)
@@ -100,6 +400,7 @@ struct ThemeSettingsScreen: View {
                         .padding(.vertical, 4)
                         .background(accent, in: Capsule())
                 }
+                .frame(maxWidth: .infinity, alignment: .center)
                 Spacer()
                 HStack(spacing: 6) {
                     RoundedRectangle(cornerRadius: 8).fill(card).frame(height: 46)
@@ -213,335 +514,5 @@ struct ThemeSettingsScreen: View {
         }
         .frame(height: 22)
         .background(Color.black.opacity(0.62), in: Capsule())
-    }
-
-    private var scopePicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                scopeChip(nil, title: "Общая")
-                ForEach(ThemePage.allCases) { page in
-                    scopeChip(page, title: page.title)
-                }
-            }
-            .padding(.horizontal, 2)
-        }
-    }
-
-    private func scopeChip(_ scope: ThemePage?, title: String) -> some View {
-        let active = selectedScope == scope
-        return Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                selectedScope = scope
-            }
-        } label: {
-            Text(title)
-                .font(.scaled(size: 14, weight: .semibold))
-                .foregroundStyle(active ? Color.black : Theme.text)
-                .padding(.horizontal, 14)
-                .frame(height: 36)
-                .background(active ? Theme.accent : Theme.surface.opacity(0.82), in: Capsule())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var themeListSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(selectedScope == nil ? "Общая тема" : "Тема: \(selectedScope!.title)")
-                .font(.scaled(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.dim)
-                .padding(.horizontal, 6)
-
-            VStack(spacing: 0) {
-                if let page = selectedScope {
-                    let inheriting = manager.state.config(for: page).skinOverride == nil
-                    Button {
-                        manager.updatePage(page) { $0.skinOverride = nil }
-                    } label: {
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Как общая (\(manager.state.globalSkin.title))")
-                                    .font(.scaled(size: 16, weight: inheriting ? .semibold : .regular))
-                                    .foregroundStyle(Theme.text)
-                                Text("Следовать общему выбору темы")
-                                    .font(.scaled(size: 12))
-                                    .foregroundStyle(Theme.dim)
-                            }
-                            Spacer()
-                            if inheriting {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(Theme.accentText)
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Divider().padding(.leading, 14)
-                }
-
-                ForEach(Array(TuneSkin.allCases.enumerated()), id: \.element.id) { index, skin in
-                    let isSelected = selectedScope == nil
-                        ? manager.state.globalSkin == skin
-                        : manager.state.config(for: selectedScope!).skinOverride == skin
-                    Button {
-                        if let page = selectedScope {
-                            manager.updatePage(page) { $0.skinOverride = skin }
-                        } else {
-                            manager.setGlobalSkin(skin)
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            skinThumbnail(skin)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(Color(skin.spec.accentColor))
-                                        .frame(width: 8, height: 8)
-                                    Text(skin.title)
-                                        .font(.scaled(size: 16, weight: isSelected ? .semibold : .regular))
-                                        .foregroundStyle(Theme.text)
-                                        .lineLimit(1)
-                                }
-                                Text(skin.subtitle)
-                                    .font(.scaled(size: 12))
-                                    .foregroundStyle(Theme.dim)
-                                    .lineLimit(2)
-                            }
-                            Spacer(minLength: 6)
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(Theme.accentText)
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    if index < TuneSkin.allCases.count - 1 {
-                        Divider().padding(.leading, 62)
-                    }
-                }
-            }
-            .background(Theme.surface.opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            Text(selectedScope == nil
-                 ? "На главной и в плеере фон ярче, а на поиске, коллекции и в списках — спокойнее. Каждую страницу можно настроить отдельно."
-                 : "Настройки действуют только для раздела «\(selectedScope!.title)».")
-                .font(.scaled(size: 12))
-                .foregroundStyle(Theme.dim)
-                .padding(.horizontal, 6)
-        }
-    }
-
-    private func skinThumbnail(_ skin: TuneSkin) -> some View {
-        ZStack {
-            if let asset = skin.spec.posterAsset {
-                Image(asset)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                LinearGradient(
-                    colors: [Color(white: 0.22), Color(white: 0.06)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            }
-            if let fg = skin.spec.foregroundAsset {
-                Image(fg)
-                    .resizable()
-                    .scaledToFill()
-            }
-        }
-        .frame(width: 36, height: 54)
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-    }
-
-    private var slidersSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(selectedScope == nil ? "Параметры главной страницы" : "Параметры · \(editPage.title)")
-                .font(.scaled(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.dim)
-                .padding(.horizontal, 6)
-
-            VStack(spacing: 14) {
-                sliderRow("Выраженность фона", value: Binding(
-                    get: { editConfig.intensity },
-                    set: { v in manager.updatePage(editPage) { $0.intensity = v } }
-                ), range: 0...1)
-                sliderRow("Затемнение", value: Binding(
-                    get: { editConfig.dim },
-                    set: { v in manager.updatePage(editPage) { $0.dim = v } }
-                ), range: 0...0.95)
-                sliderRow("Размытие фона", value: Binding(
-                    get: { editConfig.blur },
-                    set: { v in manager.updatePage(editPage) { $0.blur = v } }
-                ), range: 0...1)
-                sliderRow("Глубина параллакса", value: Binding(
-                    get: { editConfig.parallax },
-                    set: { v in manager.updatePage(editPage) { $0.parallax = v } }
-                ), range: 0...1)
-            }
-            .padding(14)
-            .background(Theme.surface.opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-    }
-
-    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        VStack(spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(.scaled(size: 15))
-                    .foregroundStyle(Theme.text)
-                Spacer()
-                Text("\(Int((value.wrappedValue * 100).rounded()))%")
-                    .font(.system(size: 14, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Theme.dim)
-            }
-            Slider(value: value, in: range)
-                .tint(Theme.accentText)
-        }
-    }
-
-    private var effectsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Эффекты")
-                .font(.scaled(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.dim)
-                .padding(.horizontal, 6)
-
-            VStack(spacing: 0) {
-                Toggle(isOn: Binding(
-                    get: { editConfig.particles },
-                    set: { v in manager.updatePage(editPage) { $0.particles = v } }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(editResolved.spec.particlesLabel)
-                            .font(.scaled(size: 16))
-                            .foregroundStyle(Theme.text)
-                        if !editResolved.spec.particlesSubtitle.isEmpty {
-                            Text(editResolved.spec.particlesSubtitle)
-                                .font(.scaled(size: 12))
-                                .foregroundStyle(Theme.dim)
-                        }
-                    }
-                }
-                .tint(Theme.accentText)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-
-                if editResolved.spec.hasLiveVideo {
-                    Divider().padding(.leading, 14)
-                    Toggle(isOn: Binding(
-                        get: { editConfig.liveVideo },
-                        set: { enabled in
-                            manager.updatePage(editPage) { $0.liveVideo = enabled }
-                            if enabled && !manager.isAquariumVideoReady {
-                                manager.ensureAquariumVideo()
-                            }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Живой видеофон")
-                                .font(.scaled(size: 16))
-                                .foregroundStyle(Theme.text)
-                            Text(videoStatusText)
-                                .font(.scaled(size: 12))
-                                .foregroundStyle(Theme.dim)
-                        }
-                    }
-                    .tint(Theme.accentText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                }
-
-                if editResolved.spec.eyesReactive {
-                    Divider().padding(.leading, 14)
-                    Toggle(isOn: Binding(
-                        get: { editConfig.reactive },
-                        set: { v in manager.updatePage(editPage) { $0.reactive = v } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Сияние глаз под музыку")
-                                .font(.scaled(size: 16))
-                                .foregroundStyle(Theme.text)
-                            Text("Пульсация глаз во время воспроизведения")
-                                .font(.scaled(size: 12))
-                                .foregroundStyle(Theme.dim)
-                        }
-                    }
-                    .tint(Theme.accentText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                }
-
-                if editPage == .player {
-                    Divider().padding(.leading, 14)
-                    Toggle(isOn: Binding(
-                        get: { editConfig.overrideVideoCover },
-                        set: { v in manager.updatePage(.player) { $0.overrideVideoCover = v } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Поверх видеообложки")
-                                .font(.scaled(size: 16))
-                                .foregroundStyle(Theme.text)
-                            Text("Показывать фон темы даже когда у трека есть видеообложка")
-                                .font(.scaled(size: 12))
-                                .foregroundStyle(Theme.dim)
-                        }
-                    }
-                    .tint(Theme.accentText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                }
-            }
-            .background(Theme.surface.opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-    }
-
-    private var videoStatusText: String {
-        switch manager.aquariumVideoState {
-        case .ready: return "Видео Aquarium загружено"
-        case .downloading(let pct): return "Скачивается: \(pct)%"
-        case .failed(let msg): return msg
-        case .idle: return "Догружается один раз при включении"
-        }
-    }
-
-    private var resetSection: some View {
-        VStack(spacing: 0) {
-            if let page = selectedScope {
-                Button {
-                    manager.resetPage(page)
-                } label: {
-                    HStack {
-                        Text("Сбросить страницу «\(page.title)»")
-                            .font(.scaled(size: 16))
-                            .foregroundStyle(Theme.accentText)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                }
-                .buttonStyle(.plain)
-                Divider().padding(.leading, 14)
-            }
-            Button(role: .destructive) {
-                manager.resetAll()
-            } label: {
-                HStack {
-                    Text("Сбросить все настройки тем")
-                        .font(.scaled(size: 16))
-                        .foregroundStyle(Color.red)
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
-            .buttonStyle(.plain)
-        }
-        .background(Theme.surface.opacity(0.76), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }

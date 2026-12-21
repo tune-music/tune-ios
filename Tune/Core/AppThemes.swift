@@ -337,6 +337,13 @@ struct AppThemeState: Codable, Equatable {
         ThemePage.allCases.contains { config(for: $0).skinOverride != nil }
     }
 
+    var needsAudioMeter: Bool {
+        ThemePage.allCases.contains { page in
+            let resolved = resolve(page: page)
+            return resolved.active && resolved.spec.eyesReactive && resolved.config.reactive
+        }
+    }
+
     static func decode(from data: Data?) -> AppThemeState {
         guard let data, let decoded = try? JSONDecoder().decode(AppThemeState.self, from: data) else {
             return AppThemeState()
@@ -382,6 +389,10 @@ final class ThemeManager: ObservableObject {
             return "\(state.globalSkin.title) · по разделам"
         }
         return state.globalSkin.title
+    }
+
+    var needsAudioMeter: Bool {
+        state.needsAudioMeter
     }
 
     func resolve(_ page: ThemePage) -> ResolvedPageTheme {

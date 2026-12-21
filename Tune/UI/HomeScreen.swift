@@ -498,6 +498,7 @@ private struct WaveHero: View {
             Text("Моя волна")
                 .font(.scaled(size: 35, weight: .bold))
                 .foregroundStyle(Theme.text)
+                .multilineTextAlignment(.center)
                 .shadow(color: colorScheme == .dark ? .black.opacity(0.45) : .clear, radius: 12, y: 2)
             HStack(spacing: 12) {
                 Button {

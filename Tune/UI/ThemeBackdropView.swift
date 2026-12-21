@@ -234,6 +234,9 @@ private final class ParallaxThemeHostView: UIView {
 
     private var displayX: CGFloat = 0
     private var displayY: CGFloat = 0
+    private var eyeLevel: Double = 0
+    private var eyeBass: Double = 0
+    private var eyeBeat: Double = 0
     private var motionRetained = false
     private var displayLink: CADisplayLink?
     private var loadedAssetKey = ""
@@ -371,7 +374,13 @@ private final class ParallaxThemeHostView: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        eyesLayer.isHidden = !(spec.eyesReactive && resolved.config.reactive)
+        let eyesVisible = spec.eyesReactive && resolved.config.reactive
+        if !eyesVisible {
+            eyeLevel = 0
+            eyeBass = 0
+            eyeBeat = 0
+        }
+        eyesLayer.isHidden = !eyesVisible
         fgContainer.isHidden = videoFrameReady && spec.hasLiveVideo && resolved.config.liveVideo
 
         vignetteLayer.startPoint = CGPoint(x: spec.vignetteCenterX, y: spec.vignetteCenterY)
@@ -513,11 +522,24 @@ private final class ParallaxThemeHostView: UIView {
         }
 
         if resolved.spec.eyesReactive && resolved.config.reactive {
-            let t = CACurrentMediaTime()
-            let pulse: Float = isPlaying
-                ? Float(max(0.22, min(1.0, 0.50 + 0.50 * sin(t * 6.2) * sin(t * 2.1))))
-                : Float(0.26 + 0.14 * sin(t * 1.15))
-            eyesLayer.opacity = pulse
+            let meter = isPlaying ? Player.shared.reactiveAudioMeter() : (level: 0.0, bass: 0.0, beat: 0.0, live: false)
+            if isPlaying && meter.live {
+                let lRate = meter.level > eyeLevel ? 34.0 : 8.5
+                let bRate = meter.bass > eyeBass ? 34.0 : 8.5
+                let kRate = meter.beat > eyeBeat ? 42.0 : 9.0
+                eyeLevel += (meter.level - eyeLevel) * (1.0 - exp(-dt * lRate))
+                eyeBass += (meter.bass - eyeBass) * (1.0 - exp(-dt * bRate))
+                eyeBeat += (meter.beat - eyeBeat) * (1.0 - exp(-dt * kRate))
+                let op = 0.08 + eyeLevel * 0.38 + eyeBass * 0.24 + eyeBeat * 0.68
+                eyesLayer.opacity = Float(min(1.0, max(0.08, op)))
+            } else {
+                let decay = 1.0 - exp(-dt * 6.0)
+                eyeLevel *= (1.0 - decay)
+                eyeBass *= (1.0 - decay)
+                eyeBeat *= (1.0 - decay)
+                let op = 0.14 + eyeLevel * 0.38 + eyeBass * 0.24 + eyeBeat * 0.68
+                eyesLayer.opacity = Float(min(1.0, max(0.14, op)))
+            }
         }
 
         if !particleLayers.isEmpty {
