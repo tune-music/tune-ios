@@ -170,7 +170,7 @@ struct HomeScreen: View {
                 .animation(.easeInOut(duration: 0.2), value: scrolled)
                 .allowsHitTesting(false)
         }
-        .background(Theme.background)
+        .themedScreenBackground(.home)
         // Панель навигации пустая, но она есть: под ней прокрученные полки размываются
         // так же, как в поиске и коллекции.
         .navigationTitle("")

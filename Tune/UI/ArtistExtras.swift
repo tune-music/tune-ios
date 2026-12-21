@@ -102,7 +102,7 @@ struct ConcertsScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Концерты")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

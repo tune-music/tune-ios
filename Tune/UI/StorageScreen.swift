@@ -77,7 +77,7 @@ struct StorageScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Занятое место")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Удалить скачанное?", isPresented: Binding(get: { doomed != nil }, set: { if !$0 { doomed = nil } })) {

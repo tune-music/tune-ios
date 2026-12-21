@@ -210,7 +210,7 @@ struct LibraryScreen: View {
             }
             .padding(.bottom, 24)
         }
-        .background(Theme.background)
+        .themedScreenBackground(.library)
         .navigationTitle("Коллекция")
         .screenRefresh { await session.refresh(interactive: true) }
         .toolbar {
@@ -406,7 +406,7 @@ struct KidsScreen: View {
                     .padding(.top, 16)
             }
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Детям")
         .navigationBarTitleDisplayMode(.inline)
         .task { if blocks == nil { await load() } }
@@ -466,7 +466,7 @@ struct DislikedArtistsScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Скрытые исполнители")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -750,7 +750,7 @@ struct CardGridScreen: View {
                     .padding(.top, 16)
             }
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -841,7 +841,7 @@ struct ItemGridScreen: View {
             }
             .padding(16)
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -854,6 +854,7 @@ struct SettingsScreen: View {
     @EnvironmentObject private var downloads: Downloads
     @ObservedObject private var externalAudio = ExternalAudio.shared
     @ObservedObject private var iconManager = AppIconManager.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.navigate) private var navigate
     @State private var showVkLogin = false
     @State private var confirmDisconnectVk = false
@@ -1002,6 +1003,16 @@ struct SettingsScreen: View {
                     Text("Как в системе").tag(0)
                     Text("Тёмная").tag(1)
                     Text("Светлая").tag(2)
+                }
+                NavigationLink {
+                    ThemeSettingsScreen()
+                } label: {
+                    HStack {
+                        Text("Темы оформления")
+                        Spacer()
+                        Text(themeManager.summaryTitle)
+                            .foregroundStyle(Theme.dim)
+                    }
                 }
                 NavigationLink {
                     AppIconSettingsView()
@@ -1192,6 +1203,8 @@ struct SettingsScreen: View {
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .themedScreenBackground(.details)
         .navigationTitle("Настройки")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: uncensor) { value in
@@ -1435,7 +1448,7 @@ struct LogScreen: View {
                 .padding(16)
                 .textSelection(.enabled)
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Журнал ошибок")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

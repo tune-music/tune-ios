@@ -54,7 +54,7 @@ struct StationsScreen: View {
                 .padding(.bottom, 24)
             }
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Все волны")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }

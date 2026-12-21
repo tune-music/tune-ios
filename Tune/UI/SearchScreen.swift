@@ -129,7 +129,7 @@ struct SearchScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .themedScreenBackground(.search)
         .safeAreaInset(edge: .top, spacing: 0) { field }
         .toolbar(.hidden, for: .navigationBar)
         .scrollDismissesKeyboard(.immediately)
@@ -237,11 +237,13 @@ struct SearchScreen: View {
         .padding(.top, 6)
         .padding(.bottom, 14)
         .background {
+            let searchTheme = ThemeManager.shared.resolve(.search)
+            let topColor = searchTheme.active ? Color(searchTheme.spec.dimColor) : Theme.background
             LinearGradient(
                 stops: [
-                    .init(color: Theme.background, location: 0),
-                    .init(color: Theme.background.opacity(0.92), location: 0.7),
-                    .init(color: Theme.background.opacity(0), location: 1),
+                    .init(color: topColor.opacity(searchTheme.active ? 0.72 : 1), location: 0),
+                    .init(color: topColor.opacity(searchTheme.active ? 0.48 : 0.92), location: 0.7),
+                    .init(color: topColor.opacity(0), location: 1),
                 ],
                 startPoint: .top, endPoint: .bottom
             )

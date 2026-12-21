@@ -437,10 +437,15 @@ private struct TrackListChrome<Content: View>: View {
     var body: some View {
         content
             .background(alignment: .top) {
+                let detailsTheme = ThemeManager.shared.resolve(.details)
                 ZStack(alignment: .top) {
-                    Theme.background
-                    LinearGradient(colors: [Theme.wash(chrome.tone), Theme.background], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 460)
+                    if detailsTheme.active {
+                        ThemeBackdropView(page: .details)
+                    } else {
+                        Theme.background
+                        LinearGradient(colors: [Theme.wash(chrome.tone), Theme.background], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 460)
+                    }
                 }
                 .ignoresSafeArea()
             }
@@ -2015,10 +2020,15 @@ struct ArtistScreen: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(alignment: .top) {
+            let detailsTheme = ThemeManager.shared.resolve(.details)
             ZStack(alignment: .top) {
-                Theme.background
-                LinearGradient(colors: [Theme.wash(tone), Theme.background], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 440)
+                if detailsTheme.active {
+                    ThemeBackdropView(page: .details)
+                } else {
+                    Theme.background
+                    LinearGradient(colors: [Theme.wash(tone), Theme.background], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 440)
+                }
             }
             .ignoresSafeArea()
         }
