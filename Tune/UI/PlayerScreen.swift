@@ -6,18 +6,11 @@ import SwiftUI
 /// а перерисовывалась от него только обложка.
 typealias CoverSwipe = TrackDrag
 
-/// Полноэкранный плеер. Показывается в собственном окне (PlayerWindow), которое и двигается
-/// под пальцем: здесь только жесты, содержимое при перетаскивании не пересчитывается.
+/// Полноэкранный плеер. Показывается в собственном окне (PlayerWindow), где единый
+/// нативный UIPanGestureRecognizer обрабатывает и сворачивание вниз (включая по обложке),
+/// и переключение треков влево/вправо без конфликтов со SwiftUI.
 struct PlayerScreen: View {
-    private enum DragLock { case horizontal, ignored }
-
-    private final class GestureStateBox {
-        var axis: DragLock?
-        var origin: CGFloat = 0
-    }
-
-    @StateObject private var swipe = CoverSwipe()
-    @State private var gestureBox = GestureStateBox()
+    @EnvironmentObject private var gestureState: PlayerGestureState
     /// Текст песни показывается на месте обложки.
     @State private var lyrics = Demo.screen == "lyrics"
     @State private var videoVisible = false
@@ -25,47 +18,22 @@ struct PlayerScreen: View {
 
     var body: some View {
         PlayerBody(lyrics: $lyrics, videoVisible: videoVisible, horizontalDragging: horizontalDragging)
-            .environmentObject(swipe)
+            .environmentObject(gestureState.swipe)
             .background {
                 PlayerBackdrop(lyrics: lyrics, videoVisible: $videoVisible)
             }
             .overlay(alignment: .top) {
                 ToastView()
             }
-            .simultaneousGesture(
-                // Вертикальное сворачивание обрабатывает нативный UIPanGestureRecognizer в PlayerWindow;
-                // здесь остаётся только горизонтальный свайп для переключения трека.
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        let move = value.translation
-                        if gestureBox.axis == nil {
-                            if !lyrics && abs(move.width) > abs(move.height) * 1.15 {
-                                gestureBox.axis = .horizontal
-                                gestureBox.origin = move.width
-                            } else if abs(move.height) > abs(move.width) {
-                                gestureBox.axis = .ignored
-                            }
-                        }
-                        if gestureBox.axis == .horizontal {
-                            if !horizontalDragging { horizontalDragging = true }
-                            swipe.move(move.width - gestureBox.origin)
-                        }
-                    }
-                    .onEnded { value in
-                        let locked = gestureBox.axis
-                        gestureBox.axis = nil
-                        if locked == .horizontal {
-                            horizontalDragging = false
-                            let far = abs(value.translation.width) > 70 || abs(value.predictedEndTranslation.width) > 220
-                            let ahead = value.translation.width < 0
-                            let flickVelocity = (value.predictedEndTranslation.width - value.translation.width) * 4
-                            swipe.release(velocity: flickVelocity) {
-                                guard far else { return }
-                                if ahead { Player.shared.next() } else { Player.shared.previous() }
-                            }
-                        }
-                    }
-            )
+            .onAppear {
+                gestureState.lyricsOpen = lyrics
+                gestureState.onHorizontalDragChanged = { dragging in
+                    horizontalDragging = dragging
+                }
+            }
+            .onChange(of: lyrics) { open in
+                gestureState.lyricsOpen = open
+            }
     }
 }
 

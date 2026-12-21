@@ -9,38 +9,36 @@ final class ThemeParallaxMotion {
     static let shared = ThemeParallaxMotion()
 
     private let manager = CMMotionManager()
-    private var observers: [UUID: (CGFloat, CGFloat) -> Void] = [:]
+    private var retainCount = 0
     private var hasBaseline = false
     private var basePitch: Double = 0
     private var baseRoll: Double = 0
-    private var smoothX: CGFloat = 0
-    private var smoothY: CGFloat = 0
+
+    private(set) var targetX: CGFloat = 0
+    private(set) var targetY: CGFloat = 0
 
     private init() {}
 
-    func subscribe(_ callback: @escaping (CGFloat, CGFloat) -> Void) -> UUID {
-        let token = UUID()
-        observers[token] = callback
-        callback(smoothX, smoothY)
+    func retain() {
+        retainCount += 1
         startIfNeeded()
-        return token
     }
 
-    func unsubscribe(_ token: UUID) {
-        observers.removeValue(forKey: token)
-        if observers.isEmpty {
+    func release() {
+        retainCount = max(0, retainCount - 1)
+        if retainCount == 0 {
             stop()
         }
     }
 
     private func startIfNeeded() {
-        guard !observers.isEmpty,
+        guard retainCount > 0,
               !manager.isDeviceMotionActive,
               manager.isDeviceMotionAvailable,
               !UIAccessibility.isReduceMotionEnabled,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         hasBaseline = false
-        manager.deviceMotionUpdateInterval = 1.0 / 60.0
+        manager.deviceMotionUpdateInterval = 1.0 / 120.0
         manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let attitude = motion?.attitude else { return }
             MainActor.assumeIsolated {
@@ -50,16 +48,11 @@ final class ThemeParallaxMotion {
                     self.baseRoll = attitude.roll
                     self.hasBaseline = true
                 } else {
-                    self.basePitch += (attitude.pitch - self.basePitch) * 0.015
-                    self.baseRoll += (attitude.roll - self.baseRoll) * 0.015
+                    self.basePitch += (attitude.pitch - self.basePitch) * 0.004
+                    self.baseRoll += (attitude.roll - self.baseRoll) * 0.004
                 }
-                let targetX = CGFloat(min(max((attitude.roll - self.baseRoll) * 2.4, -1), 1))
-                let targetY = CGFloat(min(max((attitude.pitch - self.basePitch) * 2.4, -1), 1))
-                self.smoothX += (targetX - self.smoothX) * 0.14
-                self.smoothY += (targetY - self.smoothY) * 0.14
-                for observer in self.observers.values {
-                    observer(self.smoothX, self.smoothY)
-                }
+                self.targetX = CGFloat(min(max((attitude.roll - self.baseRoll) * 2.8, -1), 1))
+                self.targetY = CGFloat(min(max((attitude.pitch - self.basePitch) * 2.8, -1), 1))
             }
         }
     }
@@ -74,10 +67,11 @@ final class ThemeParallaxMotion {
 private final class ThemeImageCache {
     static let shared = ThemeImageCache()
     private let cache = NSCache<NSString, UIImage>()
+    private var sprites: [String: CGImage] = [:]
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private init() {
-        cache.countLimit = 24
+        cache.countLimit = 28
     }
 
     func image(named name: String, blurBucket: Int, saturation: CGFloat, contrast: CGFloat) -> UIImage? {
@@ -99,7 +93,7 @@ private final class ThemeImageCache {
         if blurBucket > 0, let blur = CIFilter(name: "CIGaussianBlur") {
             let clamped = current.clampedToExtent()
             blur.setValue(clamped, forKey: kCIInputImageKey)
-            blur.setValue(Double(blurBucket) * 4.5, forKey: kCIInputRadiusKey)
+            blur.setValue(Double(blurBucket) * 3.8, forKey: kCIInputRadiusKey)
             if let out = blur.outputImage?.cropped(to: ciInput.extent) { current = out }
         }
         guard let cgImage = ciContext.createCGImage(current, from: ciInput.extent) else {
@@ -108,6 +102,47 @@ private final class ThemeImageCache {
         let result = UIImage(cgImage: cgImage, scale: source.scale, orientation: source.imageOrientation)
         cache.setObject(result, forKey: key)
         return result
+    }
+
+    func sprite(kind: ThemeParticleKind, color: UIColor) -> CGImage? {
+        guard kind != .none else { return nil }
+        var r: CGFloat = 1, g: CGFloat = 1, b: CGFloat = 1, a: CGFloat = 1
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let key = "\(kind.rawValue)|\(Int(r * 255))|\(Int(g * 255))|\(Int(b * 255))"
+        if let hit = sprites[key] { return hit }
+        let size = CGSize(width: 40, height: 40)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(x: 4, y: 4, width: 32, height: 32)
+            switch kind {
+            case .bubbles:
+                cg.setFillColor(color.withAlphaComponent(0.18).cgColor)
+                cg.fillEllipse(in: rect)
+                cg.setStrokeColor(color.withAlphaComponent(0.65).cgColor)
+                cg.setLineWidth(2.4)
+                cg.strokeEllipse(in: rect)
+                cg.setFillColor(UIColor.white.withAlphaComponent(0.85).cgColor)
+                cg.fillEllipse(in: CGRect(x: 11, y: 10, width: 7, height: 7))
+            case .petals:
+                cg.setFillColor(UIColor(red: 1, green: 0.28, blue: 0.43, alpha: 0.90).cgColor)
+                cg.fillEllipse(in: CGRect(x: 4, y: 11, width: 32, height: 18))
+            case .mist:
+                if let grad = CGGradient(
+                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: [color.withAlphaComponent(0.55).cgColor, UIColor.clear.cgColor] as CFArray,
+                    locations: [0, 1]
+                ) {
+                    let center = CGPoint(x: 20, y: 20)
+                    cg.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: 16, options: [])
+                }
+            case .none:
+                break
+            }
+        }
+        guard let cgImage = img.cgImage else { return nil }
+        sprites[key] = cgImage
+        return cgImage
     }
 }
 
@@ -177,6 +212,18 @@ private struct ParallaxThemeRepresentable: UIViewRepresentable {
     }
 }
 
+private struct ParticleSeed {
+    let seedX: Double
+    let period: Double
+    let phaseOffset: Double
+    let sway: Double
+    let depth: CGFloat
+    let scale: CGFloat
+    let alpha: Float
+    let rotOffset: Double
+    let baseY: Double
+}
+
 private final class ParallaxThemeHostView: UIView {
     private var resolved: ResolvedPageTheme?
     private var extraDim: Double = 0
@@ -185,54 +232,64 @@ private final class ParallaxThemeHostView: UIView {
     private var aquariumReady = false
     private var aquariumURL: URL?
 
-    private var tiltX: CGFloat = 0
-    private var tiltY: CGFloat = 0
-    private var motionToken: UUID?
+    private var displayX: CGFloat = 0
+    private var displayY: CGFloat = 0
+    private var motionRetained = false
     private var displayLink: CADisplayLink?
     private var loadedAssetKey = ""
+    private var loadedParticleKey = ""
 
-    private let mediaContainer = UIView()
-    private let posterImageView = UIImageView()
-    private let eyesImageView = UIImageView()
-    private let eyeGlowView = ThemeEyeGlowView()
+    // 100% GPU-composited CALayers — zero per-frame CPU draw(_:)!
+    private let bgContainer = CALayer()
+    private let bgLayer = CALayer()
     private let videoLayer = AVPlayerLayer()
     private var queuePlayer: AVQueuePlayer?
     private var looper: AVPlayerLooper?
+    private var videoReadyObs: NSKeyValueObservation?
+    private var videoFrameReady = false
     private var currentVideoPath: String?
 
-    private let atmosphereView = ThemeAtmosphereView()
+    private let fgContainer = CALayer()
+    private let fgLayer = CALayer()
+    private let eyesLayer = CALayer()
+
     private let vignetteLayer = CAGradientLayer()
-    private let dimView = UIView()
-    private let particleView = ThemeParticleView()
+    private let dimLayer = CALayer()
+
+    private let particleContainer = CALayer()
+    private var particleLayers: [CALayer] = []
+    private var particleSeeds: [ParticleSeed] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         clipsToBounds = true
 
-        posterImageView.contentMode = .scaleAspectFill
-        posterImageView.clipsToBounds = true
-
-        eyesImageView.contentMode = .scaleAspectFill
-        eyesImageView.clipsToBounds = true
-        eyesImageView.layer.compositingFilter = "screenBlendMode"
-
+        bgLayer.contentsGravity = .resizeAspectFill
+        bgLayer.masksToBounds = true
         videoLayer.videoGravity = .resizeAspectFill
+        videoLayer.opacity = 0
         videoLayer.isHidden = true
 
-        mediaContainer.addSubview(posterImageView)
-        mediaContainer.layer.addSublayer(videoLayer)
-        mediaContainer.addSubview(eyesImageView)
-        mediaContainer.addSubview(eyeGlowView)
-        addSubview(mediaContainer)
+        bgContainer.addSublayer(bgLayer)
+        bgContainer.addSublayer(videoLayer)
+        layer.addSublayer(bgContainer)
 
-        addSubview(atmosphereView)
+        fgLayer.contentsGravity = .resizeAspectFill
+        fgLayer.masksToBounds = true
+        eyesLayer.contentsGravity = .resizeAspectFill
+        eyesLayer.masksToBounds = true
+        eyesLayer.compositingFilter = "screenBlendMode"
+        eyesLayer.isHidden = true
+
+        fgContainer.addSublayer(fgLayer)
+        fgContainer.addSublayer(eyesLayer)
+        layer.addSublayer(fgContainer)
 
         vignetteLayer.type = .radial
         layer.addSublayer(vignetteLayer)
-
-        addSubview(dimView)
-        addSubview(particleView)
+        layer.addSublayer(dimLayer)
+        layer.addSublayer(particleContainer)
     }
 
     required init?(coder: NSCoder) {
@@ -245,21 +302,27 @@ private final class ParallaxThemeHostView: UIView {
             stopEffects()
         } else {
             syncEffects()
+            syncVideo()
         }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        mediaContainer.frame = bounds
-        posterImageView.frame = bounds
-        videoLayer.frame = bounds
-        eyesImageView.frame = bounds
-        eyeGlowView.frame = bounds
-        atmosphereView.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bgContainer.bounds = bounds
+        bgContainer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        bgLayer.frame = bounds
+        updateVideoFrame()
+        fgContainer.bounds = bounds
+        fgContainer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        fgLayer.frame = bounds
+        eyesLayer.frame = bounds
         vignetteLayer.frame = bounds
-        dimView.frame = bounds
-        particleView.frame = bounds
+        dimLayer.frame = bounds
+        particleContainer.frame = bounds
         applyParallaxTransforms()
+        CATransaction.commit()
     }
 
     func update(
@@ -270,7 +333,9 @@ private final class ParallaxThemeHostView: UIView {
         aquariumVideoReady: Bool,
         aquariumVideoURL: URL
     ) {
-        let dimChanged = abs(self.extraDim - extraDim) > 0.002 || self.resolved?.config.dim != resolved.config.dim || self.resolved?.skin != resolved.skin
+        let dimChanged = abs(self.extraDim - extraDim) > 0.002 ||
+            self.resolved?.config.dim != resolved.config.dim ||
+            self.resolved?.skin != resolved.skin
         self.resolved = resolved
         self.extraDim = extraDim
         self.isPlaying = isPlaying
@@ -279,81 +344,126 @@ private final class ParallaxThemeHostView: UIView {
         self.aquariumURL = aquariumVideoURL
 
         let spec = resolved.spec
-        let blurBucket = min(max(Int((resolved.config.blur * 8).rounded()), 0), 8)
+        let blurBucket = min(max(Int((resolved.config.blur * 7).rounded()), 0), 7)
+        let fgBlurBucket = Int((Double(blurBucket) * 0.5).rounded())
         let assetKey = "\(resolved.skin.rawValue)|\(blurBucket)"
         if loadedAssetKey != assetKey {
             loadedAssetKey = assetKey
-            if let name = spec.posterAsset {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let img = ThemeImageCache.shared.image(
-                        named: name,
-                        blurBucket: blurBucket,
-                        saturation: spec.saturation,
-                        contrast: spec.contrast
-                    )
-                    let eyes = spec.eyesMaskAsset.flatMap { UIImage(named: $0) }
-                    Task { @MainActor [weak self] in
-                        guard let self, self.loadedAssetKey == assetKey else { return }
-                        self.posterImageView.image = img
-                        self.eyesImageView.image = eyes
-                        self.eyesImageView.isHidden = !spec.eyesReactive
-                        self.eyeGlowView.isHidden = !spec.eyesReactive
-                    }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let bgImg = spec.posterAsset.flatMap {
+                    ThemeImageCache.shared.image(named: $0, blurBucket: blurBucket, saturation: spec.saturation, contrast: spec.contrast)
                 }
-            } else {
-                posterImageView.image = nil
-                eyesImageView.image = nil
-                eyesImageView.isHidden = true
-                eyeGlowView.isHidden = true
+                let fgImg = spec.foregroundAsset.flatMap {
+                    ThemeImageCache.shared.image(named: $0, blurBucket: fgBlurBucket, saturation: spec.saturation, contrast: spec.contrast)
+                }
+                let eyesImg = spec.eyesReactive ? spec.eyesMaskAsset.flatMap { UIImage(named: $0) } : nil
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadedAssetKey == assetKey else { return }
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.bgLayer.contents = bgImg?.cgImage
+                    self.fgLayer.contents = fgImg?.cgImage
+                    self.eyesLayer.contents = eyesImg?.cgImage
+                    CATransaction.commit()
+                }
             }
         }
 
-        eyesImageView.isHidden = !(spec.eyesReactive && resolved.config.reactive)
-        eyeGlowView.isHidden = !(spec.eyesReactive && resolved.config.reactive)
-        eyeGlowView.playing = isPlaying
-        atmosphereView.skin = resolved.skin
-        particleView.spec = spec
-        particleView.enabled = resolved.config.particles
-        particleView.parallax = CGFloat(resolved.config.parallax)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        eyesLayer.isHidden = !(spec.eyesReactive && resolved.config.reactive)
+        fgContainer.isHidden = videoFrameReady && spec.hasLiveVideo && resolved.config.liveVideo
 
         vignetteLayer.startPoint = CGPoint(x: spec.vignetteCenterX, y: spec.vignetteCenterY)
         vignetteLayer.endPoint = CGPoint(x: min(spec.vignetteCenterX + 0.65, 1), y: min(spec.vignetteCenterY + 0.65, 1))
         vignetteLayer.colors = [
             UIColor.clear.cgColor,
-            spec.dimColor.withAlphaComponent(spec.vignetteEdge * 0.9).cgColor,
+            spec.dimColor.withAlphaComponent(spec.vignetteEdge * 0.85).cgColor,
         ]
         vignetteLayer.isHidden = spec.vignetteEdge <= 0.01
 
-        let targetDimAlpha = min(max(resolved.config.dim + extraDim, 0), 0.94)
+        let targetDimAlpha = Float(min(max(resolved.config.dim + extraDim, 0), 0.94))
+        dimLayer.backgroundColor = spec.dimColor.cgColor
+        CATransaction.commit()
+
         if dimChanged {
-            UIView.animate(withDuration: 0.28, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-                self.dimView.backgroundColor = spec.dimColor.withAlphaComponent(targetDimAlpha)
-            }
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.28)
+            dimLayer.opacity = targetDimAlpha
+            CATransaction.commit()
         } else {
-            dimView.backgroundColor = spec.dimColor.withAlphaComponent(targetDimAlpha)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dimLayer.opacity = targetDimAlpha
+            CATransaction.commit()
         }
 
-        applyParallaxTransforms()
+        rebuildParticlesIfNeeded(resolved)
+        if spec.hasLiveVideo && resolved.config.liveVideo && !aquariumReady && ThemeManager.shared.aquariumVideoState == .idle {
+            ThemeManager.shared.ensureAquariumVideo()
+        }
+        updateVideoFrame()
         syncVideo()
         syncEffects()
     }
 
+    private func rebuildParticlesIfNeeded(_ resolved: ResolvedPageTheme) {
+        let spec = resolved.spec
+        let active = resolved.config.particles && spec.particleKind != .none
+        let key = "\(resolved.skin.rawValue)|\(active)|\(spec.particleCount)"
+        guard loadedParticleKey != key else { return }
+        loadedParticleKey = key
+        for layer in particleLayers { layer.removeFromSuperlayer() }
+        particleLayers.removeAll()
+        particleSeeds.removeAll()
+        guard active, let sprite = ThemeImageCache.shared.sprite(kind: spec.particleKind, color: spec.particleColor) else { return }
+
+        for i in 0..<spec.particleCount {
+            let n = Double(i)
+            let farPlane = (i & 1) == 0
+            let seed = ParticleSeed(
+                seedX: hash(n + 5),
+                period: spec.particleKind == .petals ? (10 + hash(n) * 11) : (spec.particleKind == .mist ? (18 + hash(n) * 16) : (14 + hash(n) * 14)),
+                phaseOffset: hash(n + 7),
+                sway: (hash(n + 3) * 2 - 1) * 0.09,
+                depth: farPlane ? CGFloat(0.78 + hash(n + 19) * 0.28) : CGFloat(1.25 + hash(n + 23) * 0.45),
+                scale: CGFloat(0.65 + hash(n + 11) * 1.15),
+                alpha: farPlane ? 0.55 : 0.90,
+                rotOffset: hash(n + 9) * 6.283,
+                baseY: hash(n + 13)
+            )
+            let pLayer = CALayer()
+            pLayer.contents = sprite
+            pLayer.bounds = CGRect(x: 0, y: 0, width: 22 * seed.scale, height: 22 * seed.scale)
+            pLayer.opacity = seed.alpha
+            particleContainer.addSublayer(pLayer)
+            particleLayers.append(pLayer)
+            particleSeeds.append(seed)
+        }
+    }
+
     private func applyParallaxTransforms() {
         guard let resolved else { return }
-        let strength = CGFloat(resolved.config.parallax)
+        let p = CGFloat(resolved.config.parallax)
         let side = min(bounds.width, bounds.height)
-        let overscan = 1 + 0.14 * strength
-        let baseShift = side * 0.042 * strength
-        let dx = tiltX * baseShift * 0.55
-        let dy = tiltY * baseShift * 0.55
-        mediaContainer.transform = CGAffineTransform(translationX: dx, y: dy).scaledBy(x: overscan, y: overscan)
+        let maxShift = side * 0.048 * p
 
-        let midShift = side * 0.068 * strength
-        atmosphereView.transform = CGAffineTransform(translationX: tiltX * midShift * 0.85, y: tiltY * midShift * 0.85)
-            .scaledBy(x: 1 + 0.08 * strength, y: 1 + 0.08 * strength)
+        // Opposite-sign parallax on the actual BG (-0.65x) and FG (+0.85x) artwork layers!
+        let bgScale = 1 + 0.14 * p
+        bgContainer.transform = CATransform3DTranslate(
+            CATransform3DMakeScale(bgScale, bgScale, 1),
+            -displayX * maxShift * 0.65,
+            -displayY * maxShift * 0.65,
+            0
+        )
 
-        particleView.tiltX = tiltX
-        particleView.tiltY = tiltY
+        let fgScale = 1 + 0.12 * p
+        fgContainer.transform = CATransform3DTranslate(
+            CATransform3DMakeScale(fgScale, fgScale, 1),
+            displayX * maxShift * 0.85,
+            displayY * maxShift * 0.85,
+            0
+        )
     }
 
     private func syncEffects() {
@@ -361,48 +471,108 @@ private final class ParallaxThemeHostView: UIView {
             stopEffects()
             return
         }
-        if resolved.config.parallax > 0.01 && motionToken == nil {
-            motionToken = ThemeParallaxMotion.shared.subscribe { [weak self] x, y in
-                guard let self else { return }
-                self.tiltX = x
-                self.tiltY = y
-                self.applyParallaxTransforms()
+        let reduce = UIAccessibility.isReduceMotionEnabled
+        if resolved.config.parallax > 0.01 && !reduce {
+            if !motionRetained {
+                motionRetained = true
+                ThemeParallaxMotion.shared.retain()
             }
-        } else if resolved.config.parallax <= 0.01, let token = motionToken {
-            ThemeParallaxMotion.shared.unsubscribe(token)
-            motionToken = nil
-            tiltX = 0
-            tiltY = 0
-            applyParallaxTransforms()
+        } else if motionRetained {
+            motionRetained = false
+            ThemeParallaxMotion.shared.release()
+            displayX = 0
+            displayY = 0
         }
 
-        let needsLoop = !UIAccessibility.isReduceMotionEnabled &&
-            (resolved.config.particles || resolved.spec.eyesReactive || resolved.skin == .aquarium)
-        if needsLoop && displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(tick))
-            link.preferredFramesPerSecond = 30
+        let needLoop = !reduce && (resolved.config.parallax > 0.01 || resolved.config.particles || resolved.spec.eyesReactive)
+        if needLoop && displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            if #available(iOS 15.0, *) {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            }
             link.add(to: .main, forMode: .common)
             displayLink = link
-        } else if !needsLoop {
+        } else if !needLoop {
             displayLink?.invalidate()
             displayLink = nil
         }
     }
 
-    @objc private func tick() {
+    @objc private func tick(_ link: CADisplayLink) {
         guard let resolved, resolved.active else { return }
-        if resolved.config.particles {
-            particleView.setNeedsDisplay()
+        let dt = max(0.001, min(link.targetTimestamp - link.timestamp, 0.05))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if resolved.config.parallax > 0.01 {
+            let k = CGFloat(1.0 - exp(-dt * 12.0))
+            displayX += (ThemeParallaxMotion.shared.targetX - displayX) * k
+            displayY += (ThemeParallaxMotion.shared.targetY - displayY) * k
+            applyParallaxTransforms()
         }
+
         if resolved.spec.eyesReactive && resolved.config.reactive {
             let t = CACurrentMediaTime()
-            let pulse: CGFloat = isPlaying ? CGFloat(0.55 + 0.45 * sin(t * 6.2) * sin(t * 2.1)) : CGFloat(0.26 + 0.10 * sin(t * 1.15))
-            eyesImageView.alpha = min(max(pulse, 0.2), 1.0)
-            eyeGlowView.pulse = pulse
-            eyeGlowView.setNeedsDisplay()
+            let pulse: Float = isPlaying
+                ? Float(max(0.22, min(1.0, 0.50 + 0.50 * sin(t * 6.2) * sin(t * 2.1))))
+                : Float(0.26 + 0.14 * sin(t * 1.15))
+            eyesLayer.opacity = pulse
         }
-        if resolved.skin == .aquarium {
-            atmosphereView.setNeedsDisplay()
+
+        if !particleLayers.isEmpty {
+            let w = bounds.width
+            let h = bounds.height
+            let side = min(w, h)
+            let sec = CACurrentMediaTime().truncatingRemainder(dividingBy: 600)
+            let shiftBase = side * 0.095 * CGFloat(resolved.config.parallax)
+            let kind = resolved.spec.particleKind
+
+            for i in 0..<particleLayers.count {
+                let seed = particleSeeds[i]
+                let phase = frac(sec / seed.period + seed.phaseOffset)
+                let px = displayX * shiftBase * seed.depth
+                let py = displayY * shiftBase * seed.depth
+                let cx: CGFloat
+                let cy: CGFloat
+                switch kind {
+                case .bubbles:
+                    cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
+                    cy = h * 1.08 - CGFloat(phase * 1.18) * h + py
+                    particleLayers[i].position = CGPoint(x: cx, y: cy)
+                case .petals:
+                    cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
+                    cy = CGFloat(phase * 1.20) * h - 0.08 * h + py
+                    let rot = CGFloat(phase * 9.77 + seed.rotOffset)
+                    particleLayers[i].position = CGPoint(x: cx, y: cy)
+                    particleLayers[i].transform = CATransform3DMakeRotation(rot, 0, 0, 1)
+                case .mist:
+                    cx = CGFloat(frac(seed.seedX + phase * 0.25)) * w + px
+                    cy = CGFloat(seed.baseY) * h + CGFloat(sin(phase * 6.283)) * h * 0.04 + py
+                    particleLayers[i].position = CGPoint(x: cx, y: cy)
+                case .none:
+                    break
+                }
+            }
+        }
+
+        CATransaction.commit()
+    }
+
+    private func updateVideoFrame() {
+        guard let resolved else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+        // Frame 16:9 Aquarium video cleanly around the girl & whale (videoFocusX = 0.40).
+        let videoAspect: CGFloat = 16.0 / 9.0
+        let viewAspect = w / h
+        if videoAspect > viewAspect {
+            let fullW = h * videoAspect
+            let x = (w - fullW) * resolved.spec.videoFocusX
+            videoLayer.frame = CGRect(x: x, y: 0, width: fullW, height: h)
+        } else {
+            videoLayer.frame = bounds
         }
     }
 
@@ -416,7 +586,12 @@ private final class ParallaxThemeHostView: UIView {
               aquariumReady,
               let url = aquariumURL else {
             queuePlayer?.pause()
-            videoLayer.isHidden = true
+            if videoLayer.opacity > 0 {
+                videoLayer.opacity = 0
+                videoLayer.isHidden = true
+            }
+            videoFrameReady = false
+            fgContainer.isHidden = false
             return
         }
         if currentVideoPath != url.path || queuePlayer == nil {
@@ -431,15 +606,27 @@ private final class ParallaxThemeHostView: UIView {
             queuePlayer = player
             looper = loop
             videoLayer.player = player
+            videoReadyObs = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, layer.isReadyForDisplay else { return }
+                    self.videoFrameReady = true
+                    self.videoLayer.isHidden = false
+                    CATransaction.begin()
+                    CATransaction.setAnimationDuration(0.3)
+                    self.videoLayer.opacity = 1
+                    CATransaction.commit()
+                    self.fgContainer.isHidden = true
+                }
+            }
         }
         videoLayer.isHidden = false
         queuePlayer?.play()
     }
 
     private func stopEffects() {
-        if let token = motionToken {
-            ThemeParallaxMotion.shared.unsubscribe(token)
-            motionToken = nil
+        if motionRetained {
+            motionRetained = false
+            ThemeParallaxMotion.shared.release()
         }
         displayLink?.invalidate()
         displayLink = nil
@@ -447,261 +634,27 @@ private final class ParallaxThemeHostView: UIView {
     }
 
     private func releaseVideo() {
+        videoReadyObs?.invalidate()
+        videoReadyObs = nil
+        videoFrameReady = false
         queuePlayer?.pause()
         looper?.disableLooping()
         looper = nil
         queuePlayer = nil
         videoLayer.player = nil
         currentVideoPath = nil
+        videoLayer.opacity = 0
         videoLayer.isHidden = true
+        fgContainer.isHidden = false
     }
 
     func teardown() {
         stopEffects()
         releaseVideo()
     }
-}
 
-private final class ThemeEyeGlowView: UIView {
-    var playing = false
-    var pulse: CGFloat = 0.3
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        ctx.setBlendMode(.screen)
-        let w = rect.width
-        let h = rect.height
-        let side = min(w, h)
-        let moon = CGPoint(x: w * 0.82, y: h * 0.17)
-        drawGlow(ctx: ctx, center: moon, radius: side * 0.25, inner: UIColor(red: 0.85, green: 0.92, blue: 1, alpha: 0.22 * pulse))
-        let er = side * (0.045 + pulse * 0.025)
-        drawGlow(ctx: ctx, center: CGPoint(x: w * 0.7197, y: h * 0.2437), radius: er, inner: UIColor(red: 1, green: 0.22, blue: 0.38, alpha: 0.65 * pulse))
-        drawGlow(ctx: ctx, center: CGPoint(x: w * 0.7783, y: h * 0.3162), radius: er * 0.82, inner: UIColor(red: 1, green: 0.22, blue: 0.38, alpha: 0.55 * pulse))
-    }
-
-    private func drawGlow(ctx: CGContext, center: CGPoint, radius: CGFloat, inner: UIColor) {
-        guard let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [inner.cgColor, UIColor.clear.cgColor] as CFArray,
-            locations: [0, 1]
-        ) else { return }
-        ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
-    }
-}
-
-private final class ThemeAtmosphereView: UIView {
-    var skin: TuneSkin = .classic {
-        didSet { if oldValue != skin { setNeedsDisplay() } }
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        let w = rect.width
-        let h = rect.height
-        guard w > 0, h > 0 else { return }
-        let t = CACurrentMediaTime()
-
-        switch skin {
-        case .aquarium:
-            for i in 0..<3 {
-                let sway = CGFloat(sin(t * (0.26 + Double(i) * 0.06) + Double(i) * 1.9)) * w * 0.05
-                let bx = w * (0.18 + CGFloat(i) * 0.31) + sway
-                let bw = w * (0.14 + CGFloat(i % 2) * 0.06)
-                let path = UIBezierPath()
-                path.move(to: CGPoint(x: bx - bw * 0.4, y: -h * 0.06))
-                path.addLine(to: CGPoint(x: bx + bw * 0.4, y: -h * 0.06))
-                path.addLine(to: CGPoint(x: bx + bw * 1.1, y: h * 0.88))
-                path.addLine(to: CGPoint(x: bx - bw * 0.1, y: h * 0.88))
-                path.close()
-                ctx.saveGState()
-                path.addClip()
-                if let grad = CGGradient(
-                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: [
-                        UIColor(red: 0.5, green: 1, blue: 0.94, alpha: 0.14).cgColor,
-                        UIColor.clear.cgColor,
-                    ] as CFArray,
-                    locations: [0, 1]
-                ) {
-                    ctx.drawLinearGradient(grad, start: CGPoint(x: bx, y: 0), end: CGPoint(x: bx, y: h * 0.85), options: [])
-                }
-                ctx.restoreGState()
-            }
-        case .frutigerAero:
-            if let grad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [
-                    UIColor(red: 0.82, green: 0.96, blue: 1, alpha: 0.28).cgColor,
-                    UIColor(red: 0.24, green: 0.68, blue: 1, alpha: 0.10).cgColor,
-                    UIColor.clear.cgColor,
-                ] as CFArray,
-                locations: [0, 0.45, 1]
-            ) {
-                let c = CGPoint(x: w * 0.72, y: h * 0.16)
-                ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w, h) * 0.58, options: [])
-            }
-        case .kokouNoSousei:
-            if let grad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [
-                    UIColor(red: 0.78, green: 0.86, blue: 0.94, alpha: 0.16).cgColor,
-                    UIColor.clear.cgColor,
-                ] as CFArray,
-                locations: [0, 1]
-            ) {
-                let c = CGPoint(x: w * 0.48, y: h * 0.34)
-                ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w, h) * 0.62, options: [])
-            }
-        case .everythingWillFreeze:
-            if let grad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [
-                    UIColor(white: 1, alpha: 0.10).cgColor,
-                    UIColor.clear.cgColor,
-                ] as CFArray,
-                locations: [0, 1]
-            ) {
-                let c = CGPoint(x: w * 0.5, y: h * 0.38)
-                ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w, h) * 0.55, options: [])
-            }
-        case .nightOfKnights:
-            if let grad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [
-                    UIColor(red: 1, green: 0.19, blue: 0.34, alpha: 0.19).cgColor,
-                    UIColor(red: 0.47, green: 0.57, blue: 1, alpha: 0.08).cgColor,
-                    UIColor.clear.cgColor,
-                ] as CFArray,
-                locations: [0, 0.45, 1]
-            ) {
-                let c = CGPoint(x: w * 0.78, y: h * 0.22)
-                ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w, h) * 0.58, options: [])
-            }
-        case .classic:
-            break
-        }
-    }
-}
-
-private final class ThemeParticleView: UIView {
-    var spec: SkinSpec = SkinSpec.forSkin(.classic)
-    var enabled = false
-    var parallax: CGFloat = 0.8
-    var tiltX: CGFloat = 0
-    var tiltY: CGFloat = 0
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard enabled, spec.particleKind != .none, let ctx = UIGraphicsGetCurrentContext() else { return }
-        let w = rect.width
-        let h = rect.height
-        let side = min(w, h)
-        guard side > 0 else { return }
-        let sec = CACurrentMediaTime().truncatingRemainder(dividingBy: 600)
-        let shiftBase = side * 0.095 * parallax
-
-        for i in 0..<spec.particleCount {
-            let n = Double(i)
-            let farPlane = i % 2 == 0
-            let depth: CGFloat = farPlane ? (0.78 + CGFloat(hash(n + 19)) * 0.30) : (1.28 + CGFloat(hash(n + 23)) * 0.50)
-            let depthAlpha: CGFloat = farPlane ? 0.55 : 0.92
-            let px = tiltX * shiftBase * depth
-            let py = tiltY * shiftBase * depth
-
-            switch spec.particleKind {
-            case .bubbles:
-                let period = 14 + hash(n) * 14
-                let phase = frac(sec / period + hash(n + 7))
-                let sway = (hash(n + 3) * 2 - 1) * 0.09 * Double(w)
-                let cx = CGFloat(hash(n + 5)) * w + CGFloat(sway * sin(phase * .pi)) + px
-                let cy = h * 1.08 - CGFloat(phase * 1.18) * h + py
-                let r = side * 0.012 * CGFloat(0.55 + hash(n + 11) * 1.1) * (0.75 + depth * 0.35)
-                let ellipse = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
-                ctx.setFillColor(spec.particleColor.withAlphaComponent(0.14 * depthAlpha).cgColor)
-                ctx.fillEllipse(in: ellipse)
-                ctx.setStrokeColor(spec.particleColor.withAlphaComponent(0.48 * depthAlpha).cgColor)
-                ctx.setLineWidth(max(1, r * 0.16))
-                ctx.strokeEllipse(in: ellipse)
-                let glintR = max(1, r * 0.23)
-                ctx.setFillColor(UIColor.white.withAlphaComponent(0.68 * depthAlpha).cgColor)
-                ctx.fillEllipse(in: CGRect(x: cx - r * 0.34 - glintR, y: cy - r * 0.38 - glintR, width: glintR * 2, height: glintR * 2))
-
-            case .petals:
-                let period = 10 + hash(n) * 11
-                let phase = frac(sec / period + hash(n + 7))
-                let sway = (hash(n + 3) * 2 - 1) * 0.10 * Double(w)
-                let cx = CGFloat(hash(n + 5)) * w + CGFloat(sway * sin(phase * .pi)) + px
-                let cy = CGFloat(phase * 1.20) * h - 0.08 * h + py
-                let r = side * 0.0095 * CGFloat(0.6 + hash(n + 11) * 1.15) * (0.75 + depth * 0.35)
-                let rot = CGFloat(phase * 9.77 + hash(n + 9) * 6.283)
-                ctx.saveGState()
-                ctx.translateBy(x: cx, y: cy)
-                ctx.rotate(by: rot)
-                let petal = CGRect(x: -r, y: -r * 0.54, width: r * 2, height: r * 1.08)
-                ctx.setFillColor(UIColor(red: 1, green: 0.29, blue: 0.42, alpha: 0.80 * depthAlpha).cgColor)
-                ctx.fillEllipse(in: petal)
-                ctx.restoreGState()
-
-            case .mist:
-                let period = 18 + hash(n) * 16
-                let phase = frac(sec / period + hash(n + 7))
-                let cx = CGFloat(frac(hash(n + 5) + phase * 0.25)) * w + px
-                let cy = CGFloat(hash(n + 13)) * h + CGFloat(sin(phase * 6.283)) * h * 0.04 + py
-                let r = side * 0.012 * CGFloat(0.6 + hash(n + 11) * 1.4) * (0.8 + depth * 0.3)
-                if let grad = CGGradient(
-                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: [
-                        spec.particleColor.withAlphaComponent(0.36 * depthAlpha).cgColor,
-                        UIColor.clear.cgColor,
-                    ] as CFArray,
-                    locations: [0, 1]
-                ) {
-                    let center = CGPoint(x: cx, y: cy)
-                    ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: r, options: [])
-                }
-
-            case .none:
-                break
-            }
-        }
-    }
-
-    private func hash(_ n: Double) -> Double {
-        frac(sin(n * 127.1 + 311.7) * 43758.5453)
-    }
-
-    private func frac(_ x: Double) -> Double {
-        x - floor(x)
-    }
+    private func hash(_ n: Double) -> Double { frac(sin(n * 127.1 + 311.7) * 43758.5453) }
+    private func frac(_ x: Double) -> Double { x - floor(x) }
 }
 
 private struct ThemedScreenBackgroundModifier: ViewModifier {

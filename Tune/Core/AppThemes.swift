@@ -68,9 +68,11 @@ enum ThemePage: String, CaseIterable, Codable, Identifiable {
 
 struct SkinSpec {
     let posterAsset: String?
+    let foregroundAsset: String?
     let eyesMaskAsset: String?
     let focusX: CGFloat
     let focusY: CGFloat
+    let videoFocusX: CGFloat
     let saturation: CGFloat
     let contrast: CGFloat
     let vignetteCenterX: CGFloat
@@ -98,8 +100,9 @@ struct SkinSpec {
         case .classic:
             return SkinSpec(
                 posterAsset: nil,
+                foregroundAsset: nil,
                 eyesMaskAsset: nil,
-                focusX: 0.5, focusY: 0.5,
+                focusX: 0.5, focusY: 0.5, videoFocusX: 0.5,
                 saturation: 1.0, contrast: 1.0,
                 vignetteCenterX: 0.5, vignetteCenterY: 0.5, vignetteEdge: 0,
                 dimColor: .black,
@@ -118,10 +121,11 @@ struct SkinSpec {
         case .aquarium:
             return SkinSpec(
                 posterAsset: "ThemeAquarium",
+                foregroundAsset: "ThemeAquariumFg",
                 eyesMaskAsset: nil,
-                focusX: 0.4, focusY: 0.5,
-                saturation: 0.8, contrast: 1.05,
-                vignetteCenterX: 0.45, vignetteCenterY: 0.35, vignetteEdge: 0.35,
+                focusX: 0.5, focusY: 0.5, videoFocusX: 0.40,
+                saturation: 0.88, contrast: 1.05,
+                vignetteCenterX: 0.5, vignetteCenterY: 0.45, vignetteEdge: 0.28,
                 dimColor: rgb(3, 30, 40),
                 panelColor: rgb(6, 46, 58),
                 accentColor: rgb(63, 224, 208),
@@ -129,7 +133,7 @@ struct SkinSpec {
                 aeroSheen: 0,
                 particleKind: .bubbles,
                 particleColor: rgb(161, 255, 240),
-                particleCount: 18,
+                particleCount: 16,
                 eyesReactive: false,
                 hasLiveVideo: true,
                 particlesLabel: "Пузыри",
@@ -138,10 +142,11 @@ struct SkinSpec {
         case .everythingWillFreeze:
             return SkinSpec(
                 posterAsset: "ThemeEverythingWillFreeze",
+                foregroundAsset: "ThemeEverythingWillFreezeFg",
                 eyesMaskAsset: nil,
-                focusX: 0.5, focusY: 0.42,
+                focusX: 0.5, focusY: 0.5, videoFocusX: 0.5,
                 saturation: 0.0, contrast: 1.12,
-                vignetteCenterX: 0.5, vignetteCenterY: 0.42, vignetteEdge: 0.42,
+                vignetteCenterX: 0.5, vignetteCenterY: 0.48, vignetteEdge: 0.36,
                 dimColor: rgb(8, 8, 8),
                 panelColor: rgb(16, 16, 16),
                 accentColor: rgb(238, 238, 238),
@@ -149,7 +154,7 @@ struct SkinSpec {
                 aeroSheen: 0,
                 particleKind: .mist,
                 particleColor: rgb(228, 228, 228),
-                particleCount: 16,
+                particleCount: 14,
                 eyesReactive: false,
                 hasLiveVideo: false,
                 particlesLabel: "Снежная дымка",
@@ -158,10 +163,11 @@ struct SkinSpec {
         case .frutigerAero:
             return SkinSpec(
                 posterAsset: "ThemeFrutigerAero",
+                foregroundAsset: "ThemeFrutigerAeroFg",
                 eyesMaskAsset: nil,
-                focusX: 0.72, focusY: 0.85,
-                saturation: 1.1, contrast: 1.02,
-                vignetteCenterX: 0.7, vignetteCenterY: 0.2, vignetteEdge: 0.18,
+                focusX: 0.5, focusY: 0.5, videoFocusX: 0.5,
+                saturation: 1.08, contrast: 1.02,
+                vignetteCenterX: 0.6, vignetteCenterY: 0.25, vignetteEdge: 0.16,
                 dimColor: rgb(6, 48, 96),
                 panelColor: rgb(12, 70, 130),
                 accentColor: rgb(47, 181, 255),
@@ -169,7 +175,7 @@ struct SkinSpec {
                 aeroSheen: 1.0,
                 particleKind: .bubbles,
                 particleColor: rgb(161, 224, 255),
-                particleCount: 18,
+                particleCount: 16,
                 eyesReactive: false,
                 hasLiveVideo: false,
                 particlesLabel: "Пузыри",
@@ -178,10 +184,11 @@ struct SkinSpec {
         case .kokouNoSousei:
             return SkinSpec(
                 posterAsset: "ThemeKokouNoSousei",
+                foregroundAsset: "ThemeKokouNoSouseiFg",
                 eyesMaskAsset: nil,
-                focusX: 0.5, focusY: 0.38,
-                saturation: 0.95, contrast: 1.06,
-                vignetteCenterX: 0.5, vignetteCenterY: 0.4, vignetteEdge: 0.35,
+                focusX: 0.5, focusY: 0.5, videoFocusX: 0.5,
+                saturation: 0.96, contrast: 1.06,
+                vignetteCenterX: 0.5, vignetteCenterY: 0.48, vignetteEdge: 0.34,
                 dimColor: rgb(11, 12, 17),
                 panelColor: rgb(14, 17, 26),
                 accentColor: rgb(189, 204, 216),
@@ -189,7 +196,7 @@ struct SkinSpec {
                 aeroSheen: 0.35,
                 particleKind: .mist,
                 particleColor: rgb(200, 216, 230),
-                particleCount: 18,
+                particleCount: 16,
                 eyesReactive: false,
                 hasLiveVideo: false,
                 particlesLabel: "Кристальная пыль",
@@ -198,10 +205,11 @@ struct SkinSpec {
         case .nightOfKnights:
             return SkinSpec(
                 posterAsset: "ThemeNightOfKnights",
+                foregroundAsset: "ThemeNightOfKnightsFg",
                 eyesMaskAsset: "ThemeNightOfKnightsEyes",
-                focusX: 0.75, focusY: 0.25,
-                saturation: 1.05, contrast: 1.06,
-                vignetteCenterX: 0.7, vignetteCenterY: 0.3, vignetteEdge: 0.45,
+                focusX: 0.5, focusY: 0.46, videoFocusX: 0.5,
+                saturation: 1.06, contrast: 1.06,
+                vignetteCenterX: 0.5, vignetteCenterY: 0.35, vignetteEdge: 0.38,
                 dimColor: rgb(4, 6, 18),
                 panelColor: rgb(12, 18, 48),
                 accentColor: rgb(255, 45, 85),
@@ -209,7 +217,7 @@ struct SkinSpec {
                 aeroSheen: 0,
                 particleKind: .petals,
                 particleColor: rgb(255, 74, 106),
-                particleCount: 22,
+                particleCount: 18,
                 eyesReactive: true,
                 hasLiveVideo: false,
                 particlesLabel: "Лепестки",
@@ -366,6 +374,7 @@ final class ThemeManager: ObservableObject {
     private init() {
         self.state = AppThemeState.decode(from: UserDefaults.standard.data(forKey: Self.prefKey))
         refreshVideoState()
+        maybeTriggerAquariumDownload(self.state)
     }
 
     var summaryTitle: String {
@@ -407,6 +416,18 @@ final class ThemeManager: ObservableObject {
         state = next
         if let encoded = try? JSONEncoder().encode(next) {
             UserDefaults.standard.set(encoded, forKey: Self.prefKey)
+        }
+        maybeTriggerAquariumDownload(next)
+    }
+
+    private func maybeTriggerAquariumDownload(_ next: AppThemeState) {
+        guard !isAquariumVideoReady, aquariumVideoState == .idle else { return }
+        let needsVideo = ThemePage.allCases.contains { page in
+            let resolved = next.resolve(page: page)
+            return resolved.active && resolved.skin == .aquarium && resolved.config.liveVideo
+        }
+        if needsVideo {
+            ensureAquariumVideo()
         }
     }
 

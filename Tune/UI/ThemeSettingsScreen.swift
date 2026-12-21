@@ -12,7 +12,7 @@ struct ThemeSettingsScreen: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                previewCard
+                phonePreview
                 scopePicker
                 themeListSection
                 slidersSection
@@ -27,51 +27,192 @@ struct ThemeSettingsScreen: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private var previewCard: some View {
+    private var phonePreview: some View {
         let previewPage = selectedScope ?? .home
         let resolved = manager.resolve(previewPage)
-        return ZStack(alignment: .bottomLeading) {
-            ThemeBackdropView(
-                page: previewPage,
-                isPlaying: player.isPlaying || player.isBuffering
+        return VStack(spacing: 10) {
+            ZStack {
+                ThemeBackdropView(
+                    page: previewPage,
+                    isPlaying: player.isPlaying || player.isBuffering
+                )
+                phoneMockupContent(page: previewPage, resolved: resolved)
+                VStack {
+                    Capsule()
+                        .fill(Color.black)
+                        .frame(width: 48, height: 12)
+                        .padding(.top, 7)
+                    Spacer()
+                    Capsule()
+                        .fill(resolved.active ? Color.white.opacity(0.55) : Color.secondary.opacity(0.45))
+                        .frame(width: 60, height: 3.5)
+                        .padding(.bottom, 6)
+                }
+            }
+            .frame(width: 174, height: 354)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(5)
+            .background(
+                RoundedRectangle(cornerRadius: 31, style: .continuous)
+                    .fill(Color(white: 0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 31, style: .continuous)
+                            .stroke(Color(white: 0.28), lineWidth: 1.5)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
             )
-            VStack(alignment: .leading, spacing: 6) {
-                Text(selectedScope?.title ?? "Главная · предпросмотр")
-                    .font(.scaled(size: 12, weight: .semibold))
-                    .foregroundStyle(resolved.active ? Color.white.opacity(0.78) : Theme.dim)
-                Text(resolved.skin.title)
-                    .font(.scaled(size: 20, weight: .bold))
-                    .foregroundStyle(resolved.active ? Color.white : Theme.text)
-                Spacer(minLength: 0)
-                HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(resolved.spec.accentColor))
-                        .frame(width: 34, height: 34)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Моя волна")
-                            .font(.scaled(size: 14, weight: .semibold))
-                            .foregroundStyle(resolved.active ? Color.white : Theme.text)
-                        Text("Наклоняйте iPhone для параллакса")
-                            .font(.scaled(size: 12))
-                            .foregroundStyle(resolved.active ? Color.white.opacity(0.72) : Theme.dim)
-                    }
+            VStack(spacing: 2) {
+                Text("\(previewPage.title) · \(resolved.skin.title)")
+                    .font(.scaled(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.text)
+                Text("Наклоняйте iPhone — параллакс работает вживую")
+                    .font(.scaled(size: 12))
+                    .foregroundStyle(Theme.dim)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func phoneMockupContent(page: ThemePage, resolved: ResolvedPageTheme) -> some View {
+        let fg = resolved.active ? Color.white : Theme.text
+        let muted = resolved.active ? Color.white.opacity(0.72) : Theme.dim
+        let card = Color(resolved.active ? resolved.spec.panelColor : UIColor(Theme.surface)).opacity(resolved.active ? 0.68 : 0.90)
+        let accent = Color(resolved.active ? resolved.spec.accentColor : UIColor(Theme.accent))
+
+        VStack(spacing: 0) {
+            switch page {
+            case .home:
+                HStack {
+                    Circle().fill(card).frame(width: 18, height: 18)
+                    Spacer()
+                    Circle().fill(card).frame(width: 18, height: 18)
+                }
+                Spacer()
+                VStack(spacing: 6) {
+                    Text("Моя волна")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(fg)
+                    Text("Слушать")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(accent, in: Capsule())
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 8).fill(card).frame(height: 46)
+                    RoundedRectangle(cornerRadius: 8).fill(card).frame(height: 46)
+                }
+                RoundedRectangle(cornerRadius: 8).fill(card).frame(height: 22).padding(.top, 8)
+                miniTabBar(active: 0, accent: accent).padding(.top, 5)
+
+            case .search:
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 8)).foregroundStyle(muted)
+                    Text("Поиск").font(.system(size: 9)).foregroundStyle(muted)
                     Spacer()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    Color(resolved.active ? resolved.spec.panelColor : UIColor(Theme.raised)).opacity(0.74),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(card, in: Capsule())
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 8).fill(card).frame(height: 50)
+                    }
+                }
+                .padding(.top, 10)
+                Spacer()
+                miniTabBar(active: 1, accent: accent)
+
+            case .library:
+                HStack {
+                    Text("Коллекция").font(.system(size: 13, weight: .bold)).foregroundStyle(fg)
+                    Spacer()
+                }
+                RoundedRectangle(cornerRadius: 10).fill(accent.opacity(0.82)).frame(height: 42).padding(.top, 8)
+                VStack(spacing: 7) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        HStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 5).fill(card).frame(width: 22, height: 22)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Capsule().fill(fg.opacity(0.65)).frame(width: 68, height: 5)
+                                Capsule().fill(muted.opacity(0.55)).frame(width: 44, height: 4)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.top, 9)
+                Spacer()
+                miniTabBar(active: 2, accent: accent)
+
+            case .details:
+                HStack {
+                    Circle().fill(card).frame(width: 18, height: 18)
+                    Spacer()
+                }
+                RoundedRectangle(cornerRadius: 12).fill(card).frame(width: 64, height: 64).padding(.top, 12)
+                Capsule().fill(accent).frame(width: 58, height: 16).padding(.top, 8)
+                VStack(spacing: 8) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        HStack(spacing: 6) {
+                            RoundedRectangle(cornerRadius: 4).fill(card).frame(width: 20, height: 20)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Capsule().fill(fg.opacity(0.62)).frame(width: 72, height: 5)
+                                Capsule().fill(muted.opacity(0.50)).frame(width: 46, height: 4)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(.top, 14)
+                Spacer()
+
+            case .player:
+                HStack {
+                    Circle().fill(card).frame(width: 16, height: 16)
+                    Spacer()
+                    Text("ИГРАЕТ").font(.system(size: 7, weight: .semibold)).foregroundStyle(muted)
+                    Spacer()
+                    Circle().fill(card).frame(width: 16, height: 16)
+                }
+                Spacer()
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(card.opacity(0.9))
+                    .frame(width: 118, height: 118)
+                Spacer()
+                VStack(alignment: .leading, spacing: 4) {
+                    Capsule().fill(fg.opacity(0.85)).frame(width: 86, height: 6.5)
+                    Capsule().fill(muted.opacity(0.70)).frame(width: 54, height: 5)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Capsule().fill(Color.white.opacity(0.28)).frame(height: 3).padding(.top, 10)
+                HStack(spacing: 16) {
+                    Circle().fill(Color.white.opacity(0.35)).frame(width: 12, height: 12)
+                    Circle().fill(Color.white).frame(width: 28, height: 28)
+                    Circle().fill(Color.white.opacity(0.35)).frame(width: 12, height: 12)
+                }
+                .padding(.top, 12)
             }
-            .padding(14)
         }
-        .frame(height: 196)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.75)
-        )
+        .padding(.horizontal, 11)
+        .padding(.top, 26)
+        .padding(.bottom, 15)
+    }
+
+    private func miniTabBar(active: Int, accent: Color) -> some View {
+        HStack {
+            ForEach(Array(["house.fill", "magnifyingglass", "heart.fill"].enumerated()), id: \.offset) { idx, symbol in
+                Image(systemName: symbol)
+                    .font(.system(size: 9))
+                    .foregroundStyle(idx == active ? accent : Color.white.opacity(0.55))
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: 22)
+        .background(Color.black.opacity(0.62), in: Capsule())
     }
 
     private var scopePicker: some View {
@@ -180,7 +321,7 @@ struct ThemeSettingsScreen: View {
                     }
                     .buttonStyle(.plain)
                     if index < TuneSkin.allCases.count - 1 {
-                        Divider().padding(.leading, 78)
+                        Divider().padding(.leading, 62)
                     }
                 }
             }
@@ -196,7 +337,7 @@ struct ThemeSettingsScreen: View {
     }
 
     private func skinThumbnail(_ skin: TuneSkin) -> some View {
-        Group {
+        ZStack {
             if let asset = skin.spec.posterAsset {
                 Image(asset)
                     .resizable()
@@ -208,8 +349,13 @@ struct ThemeSettingsScreen: View {
                     endPoint: .bottomTrailing
                 )
             }
+            if let fg = skin.spec.foregroundAsset {
+                Image(fg)
+                    .resizable()
+                    .scaledToFill()
+            }
         }
-        .frame(width: 52, height: 38)
+        .frame(width: 36, height: 54)
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
@@ -321,7 +467,7 @@ struct ThemeSettingsScreen: View {
                             Text("Сияние глаз под музыку")
                                 .font(.scaled(size: 16))
                                 .foregroundStyle(Theme.text)
-                            Text("Пульсация глаз и луны во время воспроизведения")
+                            Text("Пульсация глаз во время воспроизведения")
                                 .font(.scaled(size: 12))
                                 .foregroundStyle(Theme.dim)
                         }
