@@ -10,21 +10,26 @@ final class ThemeParallaxMotion {
 
     private let manager = CMMotionManager()
     private var retainCount = 0
+    private var wakeHandlers: [UUID: () -> Void] = [:]
     private var hasBaseline = false
     private var basePitch: Double = 0
     private var baseRoll: Double = 0
+    private var lastWokeX: CGFloat = 0
+    private var lastWokeY: CGFloat = 0
 
     private(set) var targetX: CGFloat = 0
     private(set) var targetY: CGFloat = 0
 
     private init() {}
 
-    func retain() {
+    func retain(id: UUID, onWake: @escaping () -> Void) {
+        wakeHandlers[id] = onWake
         retainCount += 1
         startIfNeeded()
     }
 
-    func release() {
+    func release(id: UUID) {
+        wakeHandlers.removeValue(forKey: id)
         retainCount = max(0, retainCount - 1)
         if retainCount == 0 {
             stop()
@@ -38,7 +43,7 @@ final class ThemeParallaxMotion {
               !UIAccessibility.isReduceMotionEnabled,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         hasBaseline = false
-        manager.deviceMotionUpdateInterval = 1.0 / 120.0
+        manager.deviceMotionUpdateInterval = 1.0 / 60.0
         manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let attitude = motion?.attitude else { return }
             MainActor.assumeIsolated {
@@ -51,8 +56,17 @@ final class ThemeParallaxMotion {
                     self.basePitch += (attitude.pitch - self.basePitch) * 0.004
                     self.baseRoll += (attitude.roll - self.baseRoll) * 0.004
                 }
-                self.targetX = CGFloat(min(max((attitude.roll - self.baseRoll) * 2.8, -1), 1))
-                self.targetY = CGFloat(min(max((attitude.pitch - self.basePitch) * 2.8, -1), 1))
+                let nextX = CGFloat(min(max((attitude.roll - self.baseRoll) * 2.8, -1), 1))
+                let nextY = CGFloat(min(max((attitude.pitch - self.basePitch) * 2.8, -1), 1))
+                self.targetX = nextX
+                self.targetY = nextY
+                if abs(nextX - self.lastWokeX) + abs(nextY - self.lastWokeY) > 0.004 {
+                    self.lastWokeX = nextX
+                    self.lastWokeY = nextY
+                    for handler in self.wakeHandlers.values {
+                        handler()
+                    }
+                }
             }
         }
     }
@@ -71,7 +85,12 @@ private final class ThemeImageCache {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private init() {
-        cache.countLimit = 28
+        cache.countLimit = 36
+    }
+
+    func cachedImage(named name: String, blurBucket: Int, saturation: CGFloat, contrast: CGFloat) -> UIImage? {
+        let key = "\(name)|\(blurBucket)|\(Int(saturation * 100))|\(Int(contrast * 100))" as NSString
+        return cache.object(forKey: key)
     }
 
     func image(named name: String, blurBucket: Int, saturation: CGFloat, contrast: CGFloat) -> UIImage? {
@@ -84,6 +103,15 @@ private final class ThemeImageCache {
             return source
         }
         var current = ciInput
+        var targetExtent = ciInput.extent
+        if blurBucket > 0 {
+            let maxSide = max(ciInput.extent.width, ciInput.extent.height)
+            if maxSide > 520 {
+                let scale = 520.0 / maxSide
+                current = current.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                targetExtent = current.extent
+            }
+        }
         if let colorControls = CIFilter(name: "CIColorControls") {
             colorControls.setValue(current, forKey: kCIInputImageKey)
             colorControls.setValue(saturation, forKey: kCIInputSaturationKey)
@@ -93,10 +121,10 @@ private final class ThemeImageCache {
         if blurBucket > 0, let blur = CIFilter(name: "CIGaussianBlur") {
             let clamped = current.clampedToExtent()
             blur.setValue(clamped, forKey: kCIInputImageKey)
-            blur.setValue(Double(blurBucket) * 3.8, forKey: kCIInputRadiusKey)
-            if let out = blur.outputImage?.cropped(to: ciInput.extent) { current = out }
+            blur.setValue(Double(blurBucket) * 2.2, forKey: kCIInputRadiusKey)
+            if let out = blur.outputImage?.cropped(to: targetExtent) { current = out }
         }
-        guard let cgImage = ciContext.createCGImage(current, from: ciInput.extent) else {
+        guard let cgImage = ciContext.createCGImage(current, from: targetExtent) else {
             return source
         }
         let result = UIImage(cgImage: cgImage, scale: source.scale, orientation: source.imageOrientation)
@@ -153,9 +181,12 @@ struct ThemeBackdropView: View {
 
     @ObservedObject private var manager = ThemeManager.shared
     @ObservedObject private var activity = AppActivity.shared
+    @ObservedObject private var playerWindow = PlayerWindow.shared
+    @State private var isVisible = false
 
     var body: some View {
         let resolved = manager.resolve(page)
+        let effectivelyActive = activity.active && isVisible && (page == .player || !playerWindow.visible)
         ZStack {
             Color(resolved.active ? resolved.spec.dimColor : UIColor(Theme.background))
             if resolved.active {
@@ -163,13 +194,15 @@ struct ThemeBackdropView: View {
                     resolved: resolved,
                     extraDim: extraDim,
                     isPlaying: isPlaying,
-                    active: activity.active,
+                    active: effectivelyActive,
                     aquariumVideoReady: manager.aquariumVideoState == .ready,
                     aquariumVideoURL: manager.aquariumVideoFile
                 )
                 .opacity(resolved.config.intensity)
             }
         }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .allowsHitTesting(false)
         .ignoresSafeArea()
     }
@@ -237,8 +270,11 @@ private final class ParallaxThemeHostView: UIView {
     private var eyeLevel: Double = 0
     private var eyeBass: Double = 0
     private var eyeBeat: Double = 0
+    private let motionID = UUID()
     private var motionRetained = false
     private var displayLink: CADisplayLink?
+    private var currentFrameRateTier = 0
+    private var lastSkin: TuneSkin?
     private var loadedAssetKey = ""
     private var loadedParticleKey = ""
 
@@ -282,7 +318,6 @@ private final class ParallaxThemeHostView: UIView {
         fgLayer.masksToBounds = true
         eyesLayer.contentsGravity = .resizeAspectFill
         eyesLayer.masksToBounds = true
-        eyesLayer.compositingFilter = "screenBlendMode"
         eyesLayer.isHidden = true
 
         fgContainer.addSublayer(fgLayer)
@@ -347,27 +382,61 @@ private final class ParallaxThemeHostView: UIView {
         self.aquariumURL = aquariumVideoURL
 
         let spec = resolved.spec
-        let blurBucket = min(max(Int((resolved.config.blur * 7).rounded()), 0), 7)
-        let fgBlurBucket = Int((Double(blurBucket) * 0.5).rounded())
+        let blurBucket = min(max(Int((resolved.config.blur * 12).rounded()), 0), 12)
+        let fgBlurBucket = min(max(Int((Double(blurBucket) * 0.55).rounded()), 0), 12)
+        let skinChanged = lastSkin != resolved.skin
+        if skinChanged {
+            lastSkin = resolved.skin
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            eyesLayer.contents = nil
+            CATransaction.commit()
+        }
         let assetKey = "\(resolved.skin.rawValue)|\(blurBucket)"
         if loadedAssetKey != assetKey {
             loadedAssetKey = assetKey
-            DispatchQueue.global(qos: .userInitiated).async {
-                let bgImg = spec.posterAsset.flatMap {
-                    ThemeImageCache.shared.image(named: $0, blurBucket: blurBucket, saturation: spec.saturation, contrast: spec.contrast)
-                }
-                let fgImg = spec.foregroundAsset.flatMap {
-                    ThemeImageCache.shared.image(named: $0, blurBucket: fgBlurBucket, saturation: spec.saturation, contrast: spec.contrast)
-                }
-                let eyesImg = spec.eyesReactive ? spec.eyesMaskAsset.flatMap { UIImage(named: $0) } : nil
-                Task { @MainActor [weak self] in
-                    guard let self, self.loadedAssetKey == assetKey else { return }
+            let cachedBg = spec.posterAsset.flatMap {
+                ThemeImageCache.shared.cachedImage(named: $0, blurBucket: blurBucket, saturation: spec.saturation, contrast: spec.contrast)
+            }
+            let cachedFg = spec.foregroundAsset.flatMap {
+                ThemeImageCache.shared.cachedImage(named: $0, blurBucket: fgBlurBucket, saturation: spec.saturation, contrast: spec.contrast)
+            }
+            let cachedEyes = spec.eyesReactive ? spec.eyesMaskAsset.flatMap { UIImage(named: $0) } : nil
+
+            let bgReady = spec.posterAsset == nil || cachedBg != nil
+            let fgReady = spec.foregroundAsset == nil || cachedFg != nil
+            if bgReady && fgReady {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.bgLayer.contents = cachedBg?.cgImage
+                self.fgLayer.contents = cachedFg?.cgImage
+                self.eyesLayer.contents = cachedEyes?.cgImage
+                CATransaction.commit()
+            } else {
+                if skinChanged {
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
-                    self.bgLayer.contents = bgImg?.cgImage
-                    self.fgLayer.contents = fgImg?.cgImage
-                    self.eyesLayer.contents = eyesImg?.cgImage
+                    self.bgLayer.contents = spec.posterAsset.flatMap { UIImage(named: $0)?.cgImage }
+                    self.fgLayer.contents = spec.foregroundAsset.flatMap { UIImage(named: $0)?.cgImage }
                     CATransaction.commit()
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let bgImg = spec.posterAsset.flatMap {
+                        ThemeImageCache.shared.image(named: $0, blurBucket: blurBucket, saturation: spec.saturation, contrast: spec.contrast)
+                    }
+                    let fgImg = spec.foregroundAsset.flatMap {
+                        ThemeImageCache.shared.image(named: $0, blurBucket: fgBlurBucket, saturation: spec.saturation, contrast: spec.contrast)
+                    }
+                    let eyesImg = spec.eyesReactive ? spec.eyesMaskAsset.flatMap { UIImage(named: $0) } : nil
+                    Task { @MainActor [weak self] in
+                        guard let self, self.loadedAssetKey == assetKey else { return }
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.bgLayer.contents = bgImg?.cgImage
+                        self.fgLayer.contents = fgImg?.cgImage
+                        self.eyesLayer.contents = eyesImg?.cgImage
+                        CATransaction.commit()
+                    }
                 }
             }
         }
@@ -475,6 +544,26 @@ private final class ParallaxThemeHostView: UIView {
         )
     }
 
+    private func applyFrameRate(tier: Int) {
+        guard let link = displayLink else { return }
+        if tier <= 0 {
+            if !link.isPaused { link.isPaused = true }
+            currentFrameRateTier = 0
+            return
+        }
+        if currentFrameRateTier != tier {
+            currentFrameRateTier = tier
+            if #available(iOS 15.0, *) {
+                if tier == 1 {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+                } else {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 90, preferred: 60)
+                }
+            }
+        }
+        if link.isPaused { link.isPaused = false }
+    }
+
     private func syncEffects() {
         guard let resolved, resolved.active, appActive, window != nil else {
             stopEffects()
@@ -484,26 +573,42 @@ private final class ParallaxThemeHostView: UIView {
         if resolved.config.parallax > 0.01 && !reduce {
             if !motionRetained {
                 motionRetained = true
-                ThemeParallaxMotion.shared.retain()
+                ThemeParallaxMotion.shared.retain(id: motionID) { [weak self] in
+                    guard let self, let current = self.resolved, current.active, self.appActive, self.window != nil else { return }
+                    self.applyFrameRate(tier: 2)
+                }
             }
         } else if motionRetained {
             motionRetained = false
-            ThemeParallaxMotion.shared.release()
+            ThemeParallaxMotion.shared.release(id: motionID)
             displayX = 0
             displayY = 0
+            applyParallaxTransforms()
         }
 
-        let needLoop = !reduce && (resolved.config.parallax > 0.01 || resolved.config.particles || resolved.spec.eyesReactive)
-        if needLoop && displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-            if #available(iOS 15.0, *) {
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        let eyesActive = resolved.spec.eyesReactive && resolved.config.reactive
+        let needActiveLoop = (resolved.config.parallax > 0.01) || (eyesActive && (isPlaying || eyeLevel > 0.01 || eyeBass > 0.01 || eyeBeat > 0.01))
+        let needParticles = !particleLayers.isEmpty
+        let needLoop = !reduce && (needActiveLoop || needParticles)
+
+        if needLoop {
+            if displayLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+                currentFrameRateTier = 0
             }
-            link.add(to: .main, forMode: .common)
-            displayLink = link
-        } else if !needLoop {
+            if eyesActive && isPlaying {
+                applyFrameRate(tier: 2)
+            } else if needParticles {
+                applyFrameRate(tier: 1)
+            } else {
+                applyFrameRate(tier: 2)
+            }
+        } else {
             displayLink?.invalidate()
             displayLink = nil
+            currentFrameRateTier = 0
         }
     }
 
@@ -514,14 +619,25 @@ private final class ParallaxThemeHostView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        if resolved.config.parallax > 0.01 {
+        let parallaxActive = resolved.config.parallax > 0.01
+        let targetX = ThemeParallaxMotion.shared.targetX
+        let targetY = ThemeParallaxMotion.shared.targetY
+        let tiltDelta = abs(targetX - displayX) + abs(targetY - displayY)
+        let needMotion = parallaxActive && tiltDelta > 0.0012
+        if needMotion {
             let k = CGFloat(1.0 - exp(-dt * 12.0))
-            displayX += (ThemeParallaxMotion.shared.targetX - displayX) * k
-            displayY += (ThemeParallaxMotion.shared.targetY - displayY) * k
+            displayX += (targetX - displayX) * k
+            displayY += (targetY - displayY) * k
+            applyParallaxTransforms()
+        } else if parallaxActive && (displayX != targetX || displayY != targetY) {
+            displayX = targetX
+            displayY = targetY
             applyParallaxTransforms()
         }
 
-        if resolved.spec.eyesReactive && resolved.config.reactive {
+        let eyesActive = resolved.spec.eyesReactive && resolved.config.reactive
+        let needEyes = eyesActive && (isPlaying || eyeLevel > 0.01 || eyeBass > 0.01 || eyeBeat > 0.01)
+        if needEyes {
             let meter = isPlaying ? Player.shared.reactiveAudioMeter() : (level: 0.0, bass: 0.0, beat: 0.0, live: false)
             if isPlaying && meter.live {
                 let lRate = meter.level > eyeLevel ? 34.0 : 8.5
@@ -542,7 +658,8 @@ private final class ParallaxThemeHostView: UIView {
             }
         }
 
-        if !particleLayers.isEmpty {
+        let hasParticles = !particleLayers.isEmpty
+        if hasParticles {
             let w = bounds.width
             let h = bounds.height
             let side = min(w, h)
@@ -579,6 +696,14 @@ private final class ParallaxThemeHostView: UIView {
         }
 
         CATransaction.commit()
+
+        if needMotion || needEyes {
+            applyFrameRate(tier: 2)
+        } else if hasParticles {
+            applyFrameRate(tier: 1)
+        } else {
+            applyFrameRate(tier: 0)
+        }
     }
 
     private func updateVideoFrame() {
@@ -599,21 +724,12 @@ private final class ParallaxThemeHostView: UIView {
     }
 
     private func syncVideo() {
-        guard let resolved,
-              resolved.active,
-              resolved.spec.hasLiveVideo,
-              resolved.config.liveVideo,
-              appActive,
-              window != nil,
-              aquariumReady,
-              let url = aquariumURL else {
+        guard let resolved, resolved.active, resolved.spec.hasLiveVideo, resolved.config.liveVideo else {
+            releaseVideo()
+            return
+        }
+        guard appActive, window != nil, aquariumReady, let url = aquariumURL else {
             queuePlayer?.pause()
-            if videoLayer.opacity > 0 {
-                videoLayer.opacity = 0
-                videoLayer.isHidden = true
-            }
-            videoFrameReady = false
-            fgContainer.isHidden = false
             return
         }
         if currentVideoPath != url.path || queuePlayer == nil {
@@ -630,11 +746,17 @@ private final class ParallaxThemeHostView: UIView {
             videoLayer.player = player
             videoReadyObs = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, layer.isReadyForDisplay else { return }
+                    guard let self,
+                          layer.isReadyForDisplay,
+                          self.resolved?.active == true,
+                          self.resolved?.spec.hasLiveVideo == true,
+                          self.resolved?.config.liveVideo == true,
+                          self.appActive,
+                          self.window != nil else { return }
                     self.videoFrameReady = true
                     self.videoLayer.isHidden = false
                     CATransaction.begin()
-                    CATransaction.setAnimationDuration(0.3)
+                    CATransaction.setAnimationDuration(0.2)
                     self.videoLayer.opacity = 1
                     CATransaction.commit()
                     self.fgContainer.isHidden = true
@@ -648,10 +770,11 @@ private final class ParallaxThemeHostView: UIView {
     private func stopEffects() {
         if motionRetained {
             motionRetained = false
-            ThemeParallaxMotion.shared.release()
+            ThemeParallaxMotion.shared.release(id: motionID)
         }
         displayLink?.invalidate()
         displayLink = nil
+        currentFrameRateTier = 0
         queuePlayer?.pause()
     }
 
