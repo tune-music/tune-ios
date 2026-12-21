@@ -23,17 +23,37 @@ private struct Listen {
     let track: Track
     let context: PlayContext
     let session: String?
+    let uid: String?
     let added: String
     let started = API.now()
     var played: Double = 0
     var seek = false
     var pause = false
 
-    init(track: Track, context: PlayContext, session: String?) {
+    init(track: Track, context: PlayContext, session: String?, uid: String? = nil) {
         self.track = track
         self.context = context
         self.session = session
+        self.uid = uid
         added = "\(Int.random(in: 0..<10_000_000_000_000_000))-\(Int(Date().timeIntervalSince1970) + 1)"
+    }
+
+    static func normalizedContext(_ context: PlayContext, uid: String?) -> (context: String, item: String?, playlistId: String?) {
+        switch context.kind {
+        case "radio": return ("radio", context.item, nil)
+        case "playlist": return ("playlist", context.item, context.item)
+        case "album": return ("album", context.item, nil)
+        case "artist": return ("artist", context.item, nil)
+        case "search": return ("search", context.item, nil)
+        case "various":
+            if context.name == "Мне нравится", let uid, !uid.isEmpty {
+                let likesId = "\(uid):3"
+                return ("playlist", likesId, likesId)
+            }
+            return ("other", nil, nil)
+        default:
+            return ("other", nil, nil)
+        }
     }
 
     func report(position: Double, first: Bool) -> [String: Any] {
@@ -41,6 +61,7 @@ private struct Listen {
         // Почти до конца — значит до конца: так же округляет официальный клиент.
         func snap(_ value: Double) -> Double { abs(length - value) < 0.5 ? length : value }
         func round3(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
+        let norm = Self.normalizedContext(context, uid: uid)
         var play: [String: Any] = [
             "playId": id,
             "from": "tune-ios",
@@ -48,8 +69,8 @@ private struct Listen {
             "endPositionSeconds": first ? 0 : round3(snap(position)),
             "trackLengthSeconds": round3(length),
             "timestamp": API.now(),
-            "context": context.kind,
-            "contextItem": (context.item as Any?) ?? NSNull(),
+            "context": norm.context,
+            "contextItem": (norm.item as Any?) ?? NSNull(),
             "addTracksToPlayerTime": added,
             "fromCache": false,
             "isRestored": false,
@@ -63,6 +84,7 @@ private struct Listen {
             "isLivePlayableIndex": session != nil,
             "startTimestamp": started,
         ]
+        if let playlistId = norm.playlistId { play["playlistId"] = playlistId }
         if let album = track.albumId { play["albumId"] = album }
         if let session {
             play["radioSessionId"] = session
@@ -845,7 +867,7 @@ final class Player: NSObject, ObservableObject {
         if let resume, resume > 1 {
             av.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
-        let started = Listen(track: track, context: context, session: wave)
+        let started = Listen(track: track, context: context, session: wave, uid: Session.shared.profile?.uid)
         listen = started
         if isPlaying {
             activate()
@@ -1651,7 +1673,7 @@ final class Player: NSObject, ObservableObject {
             pendingFade = nil
             av.seek(to: .zero)
             av.play()
-            let repeated = Listen(track: track, context: context, session: wave)
+            let repeated = Listen(track: track, context: context, session: wave, uid: Session.shared.profile?.uid)
             listen = repeated
             recordPlayStart(track, listenId: repeated.id)
             return

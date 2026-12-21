@@ -267,6 +267,7 @@ private final class ParallaxThemeHostView: UIView {
 
     private var displayX: CGFloat = 0
     private var displayY: CGFloat = 0
+    private var particleTime: Double = 0
     private var eyeLevel: Double = 0
     private var eyeBass: Double = 0
     private var eyeBeat: Double = 0
@@ -360,6 +361,7 @@ private final class ParallaxThemeHostView: UIView {
         dimLayer.frame = bounds
         particleContainer.frame = bounds
         applyParallaxTransforms()
+        updateParticles(sec: particleTime)
         CATransaction.commit()
     }
 
@@ -518,6 +520,10 @@ private final class ParallaxThemeHostView: UIView {
             particleLayers.append(pLayer)
             particleSeeds.append(seed)
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateParticles(sec: particleTime)
+        CATransaction.commit()
     }
 
     private func applyParallaxTransforms() {
@@ -660,39 +666,8 @@ private final class ParallaxThemeHostView: UIView {
 
         let hasParticles = !particleLayers.isEmpty
         if hasParticles {
-            let w = bounds.width
-            let h = bounds.height
-            let side = min(w, h)
-            let sec = CACurrentMediaTime().truncatingRemainder(dividingBy: 600)
-            let shiftBase = side * 0.095 * CGFloat(resolved.config.parallax)
-            let kind = resolved.spec.particleKind
-
-            for i in 0..<particleLayers.count {
-                let seed = particleSeeds[i]
-                let phase = frac(sec / seed.period + seed.phaseOffset)
-                let px = displayX * shiftBase * seed.depth
-                let py = displayY * shiftBase * seed.depth
-                let cx: CGFloat
-                let cy: CGFloat
-                switch kind {
-                case .bubbles:
-                    cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
-                    cy = h * 1.08 - CGFloat(phase * 1.18) * h + py
-                    particleLayers[i].position = CGPoint(x: cx, y: cy)
-                case .petals:
-                    cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
-                    cy = CGFloat(phase * 1.20) * h - 0.08 * h + py
-                    let rot = CGFloat(phase * 9.77 + seed.rotOffset)
-                    particleLayers[i].position = CGPoint(x: cx, y: cy)
-                    particleLayers[i].transform = CATransform3DMakeRotation(rot, 0, 0, 1)
-                case .mist:
-                    cx = CGFloat(frac(seed.seedX + phase * 0.25)) * w + px
-                    cy = CGFloat(seed.baseY) * h + CGFloat(sin(phase * 6.283)) * h * 0.04 + py
-                    particleLayers[i].position = CGPoint(x: cx, y: cy)
-                case .none:
-                    break
-                }
-            }
+            particleTime += dt
+            updateParticles(sec: particleTime)
         }
 
         CATransaction.commit()
@@ -703,6 +678,44 @@ private final class ParallaxThemeHostView: UIView {
             applyFrameRate(tier: 1)
         } else {
             applyFrameRate(tier: 0)
+        }
+    }
+
+    private func updateParticles(sec: Double) {
+        guard let resolved, !particleLayers.isEmpty else { return }
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+        let side = min(w, h)
+        let shiftBase = side * 0.095 * CGFloat(resolved.config.parallax)
+        let kind = resolved.spec.particleKind
+
+        for i in 0..<particleLayers.count {
+            let seed = particleSeeds[i]
+            let phase = frac(sec / seed.period + seed.phaseOffset)
+            let px = displayX * shiftBase * seed.depth
+            let py = displayY * shiftBase * seed.depth
+            let cx: CGFloat
+            let cy: CGFloat
+            switch kind {
+            case .bubbles:
+                cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
+                cy = h * 1.08 - CGFloat(phase * 1.18) * h + py
+                particleLayers[i].position = CGPoint(x: cx, y: cy)
+            case .petals:
+                cx = CGFloat(seed.seedX) * w + CGFloat(seed.sway * Double(w) * sin(phase * .pi)) + px
+                cy = CGFloat(phase * 1.20) * h - 0.08 * h + py
+                let rot = CGFloat(phase * 9.77 + seed.rotOffset)
+                particleLayers[i].position = CGPoint(x: cx, y: cy)
+                particleLayers[i].transform = CATransform3DMakeRotation(rot, 0, 0, 1)
+            case .mist:
+                let drift = frac(sec / (seed.period * 4.0) + seed.seedX)
+                cx = CGFloat(drift * 1.16 - 0.08) * w + px
+                cy = CGFloat(seed.baseY) * h + CGFloat(sin(sec * (6.2831853 / seed.period) + seed.phaseOffset * 6.2831853)) * h * 0.04 + py
+                particleLayers[i].position = CGPoint(x: cx, y: cy)
+            case .none:
+                break
+            }
         }
     }
 
