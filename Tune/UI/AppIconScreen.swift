@@ -48,6 +48,8 @@ struct AppIconSettingsView: View {
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .themedScreenBackground(.details)
         .navigationTitle("Иконка приложения")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Иконка приложения", isPresented: Binding(

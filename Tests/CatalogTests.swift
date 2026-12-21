@@ -970,6 +970,19 @@ struct CatalogTests {
         )
         assertCheck(localMerged.map(\.id) == ["200", "9000000046", "100"], "Local sources order mismatch: \(localMerged.map(\.id))")
         assertCheck(localMerged[0].source == "Моя волна" && localMerged[1].source == "Каталог Tune" && localMerged[2].source == "Поиск", "Local sources labels mismatch")
+
+        // Повторное прослушивание трека из коллекции должно подниматься выше более старого трека из волны.
+        let replayedMerged = CatalogHistoryMerge.merge(
+            remote: [("W", "2026-11-29", "Моя волна"), ("A", "2026-11-29", "Мне нравится")],
+            catalog: [("A", baseTs + 300), ("W", baseTs)],
+            remoteTimes: ["W": baseTs, "A": baseTs + 300],
+            limit: 10,
+            catalogSource: "Каталог Tune",
+            timeZone: tz,
+            localSources: ["A": "Мне нравится", "W": "Моя волна"]
+        )
+        assertCheck(replayedMerged.map(\.id) == ["A", "W"], "Replayed collection track must appear above older wave track: \(replayedMerged.map(\.id))")
+        assertCheck(replayedMerged[0].source == "Мне нравится", "Replayed collection track source mismatch")
     }
 
     private static func testAudioRevAndCacheTagDetection() {

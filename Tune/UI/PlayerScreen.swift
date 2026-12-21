@@ -6,18 +6,11 @@ import SwiftUI
 /// а перерисовывалась от него только обложка.
 typealias CoverSwipe = TrackDrag
 
-/// Полноэкранный плеер. Показывается в собственном окне (PlayerWindow), которое и двигается
-/// под пальцем: здесь только жесты, содержимое при перетаскивании не пересчитывается.
+/// Полноэкранный плеер. Показывается в собственном окне (PlayerWindow), где единый
+/// нативный UIPanGestureRecognizer обрабатывает и сворачивание вниз (включая по обложке),
+/// и переключение треков влево/вправо без конфликтов со SwiftUI.
 struct PlayerScreen: View {
-    private enum DragLock { case horizontal, vertical, ignored }
-
-    private final class GestureStateBox {
-        var axis: DragLock?
-        var origin: CGFloat = 0
-    }
-
-    @StateObject private var swipe = CoverSwipe()
-    @State private var gestureBox = GestureStateBox()
+    @EnvironmentObject private var gestureState: PlayerGestureState
     /// Текст песни показывается на месте обложки.
     @State private var lyrics = Demo.screen == "lyrics"
     @State private var videoVisible = false
@@ -25,76 +18,52 @@ struct PlayerScreen: View {
 
     var body: some View {
         PlayerBody(lyrics: $lyrics, videoVisible: videoVisible, horizontalDragging: horizontalDragging)
-            .environmentObject(swipe)
+            .environmentObject(gestureState.swipe)
             .background {
                 PlayerBackdrop(lyrics: lyrics, videoVisible: $videoVisible)
             }
             .overlay(alignment: .top) {
                 ToastView()
             }
-            .gesture(
-                // Вниз — закрыть плеер, в стороны — переключить трек. Направление жеста
-                // определяется в его начале и до конца не меняется.
-                DragGesture(minimumDistance: 8)
-                    .onChanged { value in
-                        let move = value.translation
-                        if gestureBox.axis == nil {
-                            if abs(move.width) > abs(move.height) {
-                                gestureBox.axis = lyrics ? .ignored : .horizontal
-                                gestureBox.origin = move.width
-                            } else {
-                                gestureBox.axis = .vertical
-                            }
-                        }
-                        switch gestureBox.axis {
-                        case .vertical:
-                            PlayerWindow.shared.drag(move.height)
-                        case .horizontal:
-                            if !horizontalDragging { horizontalDragging = true }
-                            swipe.move(move.width - gestureBox.origin)
-                        case .ignored, nil:
-                            break
-                        }
-                    }
-                    .onEnded { value in
-                        let locked = gestureBox.axis
-                        gestureBox.axis = nil
-                        horizontalDragging = false
-                        switch locked {
-                        case .horizontal:
-                            let far = abs(value.translation.width) > 70 || abs(value.predictedEndTranslation.width) > 220
-                            let ahead = value.translation.width < 0
-                            let flickVelocity = (value.predictedEndTranslation.width - value.translation.width) * 4
-                            swipe.release(velocity: flickVelocity) {
-                                guard far else { return }
-                                if ahead { Player.shared.next() } else { Player.shared.previous() }
-                            }
-                        case .vertical:
-                            PlayerWindow.shared.release(predicted: value.predictedEndTranslation.height)
-                        case .ignored, nil:
-                            break
-                        }
-                    }
-            )
+            .onAppear {
+                gestureState.lyricsOpen = lyrics
+                gestureState.onHorizontalDragChanged = { dragging in
+                    horizontalDragging = dragging
+                }
+            }
+            .onChange(of: lyrics) { open in
+                gestureState.lyricsOpen = open
+            }
     }
 }
 
-/// Фон плеера: цвет обложки, уходящий в чёрный, и видео-оформление трека при наличии.
+/// Фон плеера: выбранная тема с многослойным параллаксом или цвет обложки, и видео-оформление трека при наличии.
 private struct PlayerBackdrop: View {
     let lyrics: Bool
     @Binding var videoVisible: Bool
     @EnvironmentObject private var player: Player
+    @ObservedObject private var themes = ThemeManager.shared
     @AppStorage("playerVideoBackground") private var videoEnabled = true
     @State private var tone = Theme.tone
 
     var body: some View {
+        let playerTheme = themes.resolve(.player)
+        let allowVideo = videoEnabled && !(playerTheme.active && playerTheme.config.overrideVideoCover)
         ZStack {
-            Color(white: 0.05)
-            LinearGradient(colors: [tone, Color(white: 0.05)], startPoint: .top, endPoint: .bottom)
+            if playerTheme.active {
+                ThemeBackdropView(
+                    page: .player,
+                    extraDim: lyrics ? 0.28 : 0,
+                    isPlaying: player.isPlaying || player.isBuffering
+                )
+            } else {
+                Color(white: 0.05)
+                LinearGradient(colors: [tone, Color(white: 0.05)], startPoint: .top, endPoint: .bottom)
+            }
             PlayerVideoBackdropView(
                 videoURL: player.current?.backgroundVideoUri.flatMap(URL.init(string:)),
                 isPlaying: player.isPlaying || player.isBuffering,
-                isEnabled: videoEnabled,
+                isEnabled: allowVideo,
                 lyricsOpen: lyrics,
                 playbackRate: player.sound.speed,
                 seekRevision: player.seekRevision,
@@ -152,6 +121,7 @@ private struct PlayerBody: View {
     @EnvironmentObject private var session: Session
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var router: Router
+    @EnvironmentObject private var safeInsets: PlayerSafeInsets
     @ObservedObject private var externalAudio = ExternalAudio.shared
     @AppStorage(PlayerBarConfig.prefKey) private var rawBottomActions = ""
     @AppStorage("streamQuality") private var streamQuality = Settings.streamQuality
@@ -164,22 +134,27 @@ private struct PlayerBody: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let side = max(140, min(geometry.size.width - 48, geometry.size.height * 0.44))
+            let bottomPad = max(safeInsets.bottom, 12) + 8
+            let topPad = safeInsets.top + 8
+            let usableHeight = max(200, geometry.size.height - topPad - bottomPad)
+            let side = max(140, min(geometry.size.width - 48, usableHeight * 0.44))
             VStack(spacing: 0) {
                 top
                 ZStack {
                     if lyrics, let track = player.current {
                         LyricsPane(track: track, progress: player.progress)
                             .id(track.id)
-                            .transition(.opacity)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            .zIndex(1)
                     } else {
                         PlayerCover(side: side, dimmedForVideo: videoVisible && !horizontalDragging)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            .zIndex(0)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.vertical, 10)
-                .animation(.easeInOut(duration: 0.25), value: lyrics)
+                .animation(.spring(response: 0.36, dampingFraction: 0.88), value: lyrics)
                 if let track = player.current {
                     titles(track)
                     SeekBar(progress: player.progress, seek: { player.seek(to: $0) }) {
@@ -193,8 +168,8 @@ private struct PlayerBody: View {
                 }
             }
             .padding(.horizontal, 24)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
+            .padding(.top, topPad)
+            .padding(.bottom, bottomPad)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         // Пока открыт текст песни, экран не гаснет: его читают, не трогая телефон.
@@ -523,7 +498,9 @@ private struct PlayerBody: View {
         switch action {
         case .lyrics:
             Button {
-                lyrics.toggle()
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+                    lyrics.toggle()
+                }
             } label: {
                 Image(systemName: "text.quote")
                     .foregroundStyle(lyrics ? Theme.accent : Color.white.opacity(0.85))
@@ -939,6 +916,7 @@ private struct SeekBar<Status: View>: View {
                 .animation(.easeOut(duration: 0.15), value: drag == nil)
             }
             .frame(height: 24)
+            .background(SeekTouchMarkerView())
             HStack(spacing: 8) {
                 Text(timeText(value))
                 Spacer(minLength: 4)
@@ -957,6 +935,12 @@ private struct SeekBar<Status: View>: View {
             .foregroundStyle(.white.opacity(0.6))
         }
     }
+}
+
+/// Пометка области перемотки для UIKit hit-test в PlayerWindow.
+private struct SeekTouchMarkerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> PlayerSeekTouchMarker { PlayerSeekTouchMarker() }
+    func updateUIView(_ uiView: PlayerSeekTouchMarker, context: Context) {}
 }
 
 /// Системная кнопка выбора колонки или наушников (AirPlay, Bluetooth).
@@ -1145,6 +1129,17 @@ private struct LyricsPane: View {
 
     @State private var active: Int?
 
+    init(track: Track, progress: PlaybackProgress) {
+        self.track = track
+        self.progress = progress
+        if let cached = API.cachedLyrics(for: track, anySource: Connectivity.shared.offline) {
+            let timed = cached.lines.filter { $0.time != nil }
+            _lines = State(initialValue: cached.lines)
+            _info = State(initialValue: cached)
+            _active = State(initialValue: Self.currentLine(in: timed, at: progress.position))
+        }
+    }
+
     var body: some View {
         Group {
             if let lines {
@@ -1212,10 +1207,20 @@ private struct LyricsPane: View {
     private func show(_ found: LyricsText?, failed: Bool = false) {
         let resolved = found?.lines ?? []
         let timed = resolved.filter { $0.time != nil }
-        active = Self.currentLine(in: timed, at: progress.position)
-        info = found
-        loadFailed = failed
-        lines = resolved
+        let nextActive = Self.currentLine(in: timed, at: progress.position)
+        if lines == nil {
+            withAnimation(.easeOut(duration: 0.24)) {
+                active = nextActive
+                info = found
+                loadFailed = failed
+                lines = resolved
+            }
+        } else {
+            active = nextActive
+            info = found
+            loadFailed = failed
+            lines = resolved
+        }
     }
 
     /// Под текстом, как в Tune Native: авторы и источник, если это не Яндекс.

@@ -2884,14 +2884,33 @@ enum CatalogHistoryMerge {
 
         var effectiveRemoteTimes = remoteTimes
         var remoteRawDays: [String: [Date?]] = [:]
-        for row in remote {
+        var remoteFirstIndex: [String: Int] = [:]
+        let remoteParsedDates: [Date?] = remote.enumerated().map { idx, row in
             let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
             remoteRawDays[row.id, default: []].append(rd)
+            if remoteFirstIndex[row.id] == nil {
+                remoteFirstIndex[row.id] = idx
+            }
+            return rd
         }
         var matchedInRemote = Set<String>()
+        var replayedIds = Set<String>()
         for c in catalog {
             guard let days = remoteRawDays[c.id] else { continue }
             let catDay = df.date(from: formatDate(c.ts))
+            let firstIdx = remoteFirstIndex[c.id] ?? Int.max
+            let replayedAboveRemote = firstIdx > 0 && (0..<firstIdx).contains { idx in
+                if let et = remoteTimes[remote[idx].id], et < c.ts { return true }
+                if let rd = remoteParsedDates[idx], let cd = catDay,
+                   (cal.dateComponents([.day], from: rd, to: cd).day ?? 0) > 1 {
+                    return true
+                }
+                return false
+            }
+            if replayedAboveRemote {
+                replayedIds.insert(c.id)
+                continue
+            }
             let matchesDay = days.contains { rd in
                 guard let rd, let catDay else { return true }
                 return abs(cal.dateComponents([.day], from: rd, to: catDay).day ?? 2) <= 1
@@ -2906,7 +2925,7 @@ enum CatalogHistoryMerge {
         var items: [RemoteRow] = remote.map { row in
             let rd = row.date.isEmpty ? nil : df.date(from: String(row.date.prefix(10)))
             let localTs: Int64?
-            if usedTimes.insert(row.id).inserted, let ts = effectiveRemoteTimes[row.id] {
+            if !replayedIds.contains(row.id), usedTimes.insert(row.id).inserted, let ts = effectiveRemoteTimes[row.id] {
                 let localStr = formatDate(ts)
                 if let rd, let ld = df.date(from: localStr) {
                     let diff = abs(cal.dateComponents([.day], from: rd, to: ld).day ?? 2)

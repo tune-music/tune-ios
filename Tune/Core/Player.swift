@@ -23,17 +23,37 @@ private struct Listen {
     let track: Track
     let context: PlayContext
     let session: String?
+    let uid: String?
     let added: String
     let started = API.now()
     var played: Double = 0
     var seek = false
     var pause = false
 
-    init(track: Track, context: PlayContext, session: String?) {
+    init(track: Track, context: PlayContext, session: String?, uid: String? = nil) {
         self.track = track
         self.context = context
         self.session = session
+        self.uid = uid
         added = "\(Int.random(in: 0..<10_000_000_000_000_000))-\(Int(Date().timeIntervalSince1970) + 1)"
+    }
+
+    static func normalizedContext(_ context: PlayContext, uid: String?) -> (context: String, item: String?, playlistId: String?) {
+        switch context.kind {
+        case "radio": return ("radio", context.item, nil)
+        case "playlist": return ("playlist", context.item, context.item)
+        case "album": return ("album", context.item, nil)
+        case "artist": return ("artist", context.item, nil)
+        case "search": return ("search", context.item, nil)
+        case "various":
+            if context.name == "Мне нравится", let uid, !uid.isEmpty {
+                let likesId = "\(uid):3"
+                return ("playlist", likesId, likesId)
+            }
+            return ("other", nil, nil)
+        default:
+            return ("other", nil, nil)
+        }
     }
 
     func report(position: Double, first: Bool) -> [String: Any] {
@@ -41,6 +61,7 @@ private struct Listen {
         // Почти до конца — значит до конца: так же округляет официальный клиент.
         func snap(_ value: Double) -> Double { abs(length - value) < 0.5 ? length : value }
         func round3(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
+        let norm = Self.normalizedContext(context, uid: uid)
         var play: [String: Any] = [
             "playId": id,
             "from": "tune-ios",
@@ -48,8 +69,8 @@ private struct Listen {
             "endPositionSeconds": first ? 0 : round3(snap(position)),
             "trackLengthSeconds": round3(length),
             "timestamp": API.now(),
-            "context": context.kind,
-            "contextItem": (context.item as Any?) ?? NSNull(),
+            "context": norm.context,
+            "contextItem": (norm.item as Any?) ?? NSNull(),
             "addTracksToPlayerTime": added,
             "fromCache": false,
             "isRestored": false,
@@ -63,6 +84,7 @@ private struct Listen {
             "isLivePlayableIndex": session != nil,
             "startTimestamp": started,
         ]
+        if let playlistId = norm.playlistId { play["playlistId"] = playlistId }
         if let album = track.albumId { play["albumId"] = album }
         if let session {
             play["radioSessionId"] = session
@@ -307,9 +329,23 @@ final class Player: NSObject, ObservableObject {
         if now.color != color { now.color = color }
     }
 
+    private var needsAudioTap: Bool {
+        sound.needsAudioMix || ThemeManager.shared.needsAudioMeter
+    }
+
     func audioMeter() -> (level: Double, bass: Double, live: Bool) {
         guard isPlaying && av.timeControlStatus == .playing else { return (0, 0, false) }
         return audioEffects.currentMeter()
+    }
+
+    func reactiveAudioMeter() -> (level: Double, bass: Double, beat: Double, live: Bool) {
+        guard isPlaying && av.timeControlStatus == .playing else { return (0, 0, 0, false) }
+        return audioEffects.currentReactiveMeter()
+    }
+
+    func refreshAudioTapIfNeeded() {
+        guard needsAudioTap else { return }
+        prepareEffectsForStream(notify: false)
     }
 
     func ynisonPlayback() -> YnisonProtocol.Playback {
@@ -521,7 +557,7 @@ final class Player: NSObject, ObservableObject {
         // Следующий трек уже лежит в запасном проигрывателе: меняем их местами.
         if version == nil, !viaFile, resume == nil, let ready = preloaded, ready.id == track.id,
            spare.currentItem === ready.item, ready.item.status != .failed, spare.status != .failed,
-           !sound.needsAudioMix || ready.item.audioMix != nil {
+           !needsAudioTap || ready.item.audioMix != nil {
             preloaded = nil
             audibleVersion = ready.version
             fromPreload = true
@@ -661,7 +697,7 @@ final class Player: NSObject, ObservableObject {
             throw error
         }
         ExternalAudio.shared.clearActive(track.id)
-        if !source.needsFile, !viaFile, !sound.needsAudioMix, let url = source.urls.first {
+        if !source.needsFile, !viaFile, !needsAudioTap, let url = source.urls.first {
             let asset = AVURLAsset(url: url, options: ["AVURLAssetOutOfBandMIMETypeKey": source.mime])
             let item = AVPlayerItem(asset: asset)
             item.audioTimePitchAlgorithm = sound.pitchAlgorithm
@@ -731,7 +767,7 @@ final class Player: NSObject, ObservableObject {
             if spare.rate > 0 { spare.rate = sound.speed }
             refreshNowPlaying()
         }
-        guard sound.needsAudioMix else {
+        guard needsAudioTap else {
             effectsTask?.cancel()
             effectsTask = nil
             return
@@ -739,16 +775,16 @@ final class Player: NSObject, ObservableObject {
         prepareEffectsForStream()
     }
 
-    private func prepareEffectsForStream() {
+    private func prepareEffectsForStream(notify: Bool = true) {
         guard effectsTask == nil, streamed, let track = current, let item = av.currentItem,
               item.audioMix == nil, !Settings.offlineMode else { return }
         let turn = generation
-        Session.shared.show("Загружаем трек для эффектов")
+        if notify { Session.shared.show("Загружаем трек для эффектов") }
         effectsTask = Task { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.makeItem(track, viaFile: true)
-                guard !Task.isCancelled, turn == self.generation, self.sound.needsAudioMix else { return }
+                guard !Task.isCancelled, turn == self.generation, self.needsAudioTap else { return }
                 self.effectsTask = nil
                 let position = self.progress.position
                 self.endCurrent(.skipped)
@@ -756,7 +792,7 @@ final class Player: NSObject, ObservableObject {
             } catch {
                 guard !Task.isCancelled, turn == self.generation else { return }
                 self.effectsTask = nil
-                Session.shared.show("Не удалось загрузить трек для эффектов")
+                if notify { Session.shared.show("Не удалось загрузить трек для эффектов") }
             }
         }
     }
@@ -831,7 +867,7 @@ final class Player: NSObject, ObservableObject {
         if let resume, resume > 1 {
             av.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
-        let started = Listen(track: track, context: context, session: wave)
+        let started = Listen(track: track, context: context, session: wave, uid: Session.shared.profile?.uid)
         listen = started
         if isPlaying {
             activate()
@@ -842,7 +878,7 @@ final class Player: NSObject, ObservableObject {
         if #available(iOS 18.0, *), resolvedIsrc?.trackId != track.id, isrcTask == nil {
             loadIsrc(for: track)
         }
-        if sound.needsAudioMix { prepareEffectsForStream() }
+        if needsAudioTap { prepareEffectsForStream(notify: sound.needsAudioMix) }
         let report = started.report(position: 0, first: true)
         let session = wave
         Task.detached(priority: .utility) {
@@ -1637,7 +1673,7 @@ final class Player: NSObject, ObservableObject {
             pendingFade = nil
             av.seek(to: .zero)
             av.play()
-            let repeated = Listen(track: track, context: context, session: wave)
+            let repeated = Listen(track: track, context: context, session: wave, uid: Session.shared.profile?.uid)
             listen = repeated
             recordPlayStart(track, listenId: repeated.id)
             return

@@ -71,6 +71,7 @@ struct PlayerVideoBackdropView: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
+                .animation(.easeInOut(duration: 0.28), value: lyricsOpen)
                 .transition(.opacity)
             }
         }

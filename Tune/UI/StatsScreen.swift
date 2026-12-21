@@ -191,7 +191,7 @@ struct StatsScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Статистика")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

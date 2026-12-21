@@ -70,7 +70,7 @@ struct ChangesScreen: View {
             .padding(.top, 8)
             .padding(.bottom, 24)
         }
-        .background(Theme.background)
+        .themedScreenBackground(.details)
         .navigationTitle("Что нового")
         .navigationBarTitleDisplayMode(.inline)
     }
