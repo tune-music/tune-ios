@@ -443,6 +443,8 @@ private struct WaveHero: View {
     @EnvironmentObject private var player: Player
     @ObservedObject private var now = Player.shared.now
     @ObservedObject private var wheel = WaveWheel.shared
+    @ObservedObject private var playerWindow = PlayerWindow.shared
+    @ObservedObject private var themes = ThemeManager.shared
     @StateObject private var volume = DeviceVolume()
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
@@ -572,16 +574,18 @@ private struct WaveHero: View {
         .frame(maxWidth: .infinity)
         .frame(height: 244)
         .background(alignment: .center) {
-            WaveGlow(
-                playing: now.playing,
-                animated: phase == .active && !reduceMotion && !lowPower,
-                volume: volume.level,
-                waveHex: waveHex,
-                waveKey: waveKey
-            )
-            .frame(height: 540)
-            .accessibilityHidden(true)
-            .allowsHitTesting(false)
+            if !themes.resolve(.home).active {
+                WaveGlow(
+                    playing: now.playing,
+                    animated: phase == .active && now.playing && !playerWindow.visible && !reduceMotion && !lowPower,
+                    volume: volume.level,
+                    waveHex: waveHex,
+                    waveKey: waveKey
+                )
+                .frame(height: 540)
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            }
         }
         .onChange(of: phase) { state in
             if state == .active { volume.refresh() }
@@ -730,7 +734,7 @@ private struct WaveGlow: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animated)) { frame in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animated)) { frame in
             let state = step(at: frame.date)
             Canvas { context, size in
                 let isLight = colorScheme == .light

@@ -168,6 +168,8 @@ final class AudioEffects {
     private var activeItemID: ObjectIdentifier?
     private let systemHapticsLock = NSLock()
     private var hapticsSuppressedBySystem = false
+    private let foregroundLock = NSLock()
+    private var isForegroundFlag = true
     private let haptics = MusicHaptics()
 
     func setCurrentTrack(_ id: String?, needsProfile: Bool) {
@@ -212,7 +214,17 @@ final class AudioEffects {
     }
 
     func setForeground(_ foreground: Bool) {
+        foregroundLock.lock()
+        isForegroundFlag = foreground
+        foregroundLock.unlock()
         haptics.setForeground(foreground)
+    }
+
+    fileprivate func isForegroundForMeter() -> Bool {
+        guard foregroundLock.try() else { return false }
+        let fg = isForegroundFlag
+        foregroundLock.unlock()
+        return fg
     }
 
     func setSuppressedBySystem(_ suppressed: Bool) {
@@ -638,7 +650,9 @@ final class AudioEffects {
                 }
                 configure(settings)
             }
-            analyzeMeter(list, frames: frames)
+            if effects.isForegroundForMeter() {
+                analyzeMeter(list, frames: frames)
+            }
             analyzeProfile(list, frames: frames)
             if current.needsAudioDsp {
                 let buffers = UnsafeMutableAudioBufferListPointer(list)

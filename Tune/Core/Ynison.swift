@@ -189,12 +189,15 @@ final class Ynison: ObservableObject {
     }
 
     private func monitor(_ socket: URLSessionWebSocketTask, turn: Int) async {
-        var ticks = 0
+        var elapsed = 0
         while !Task.isCancelled, turn == epoch {
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            let active = Player.shared.isPlaying && AppActivity.shared.active
+            let stepSec = active ? 1 : 5
+            try? await Task.sleep(nanoseconds: UInt64(stepSec) * 1_000_000_000)
             guard !Task.isCancelled, turn == epoch else { return }
-            ticks += 1
-            if ticks % 25 == 0 {
+            elapsed += stepSec
+            if elapsed >= 25 {
+                elapsed = 0
                 socket.sendPing { error in
                     if error != nil { socket.cancel(with: .goingAway, reason: nil) }
                 }

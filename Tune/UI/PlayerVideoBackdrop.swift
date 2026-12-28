@@ -289,7 +289,8 @@ private final class PlayerLayerContainer: UIView {
         }
         isSeeking = true
         lastSyncTime = Date()
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSeeking = false
@@ -320,7 +321,8 @@ private final class PlayerLayerContainer: UIView {
         guard drift > threshold, now.timeIntervalSince(lastSyncTime) >= cooldown else { return }
         lastSyncTime = now
         isSeeking = true
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        let tolerance = CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isSeeking = false
             }

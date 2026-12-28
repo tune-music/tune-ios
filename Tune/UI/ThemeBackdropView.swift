@@ -20,7 +20,22 @@ final class ThemeParallaxMotion {
     private(set) var targetX: CGFloat = 0
     private(set) var targetY: CGFloat = 0
 
-    private init() {}
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    self.stop()
+                } else {
+                    self.startIfNeeded()
+                }
+            }
+        }
+    }
 
     func retain(id: UUID, onWake: @escaping () -> Void) {
         wakeHandlers[id] = onWake
@@ -43,7 +58,7 @@ final class ThemeParallaxMotion {
               !UIAccessibility.isReduceMotionEnabled,
               !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         hasBaseline = false
-        manager.deviceMotionUpdateInterval = 1.0 / 60.0
+        manager.deviceMotionUpdateInterval = 1.0 / 30.0
         manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let attitude = motion?.attitude else { return }
             MainActor.assumeIsolated {
@@ -60,7 +75,7 @@ final class ThemeParallaxMotion {
                 let nextY = CGFloat(min(max((attitude.pitch - self.basePitch) * 2.8, -1), 1))
                 self.targetX = nextX
                 self.targetY = nextY
-                if abs(nextX - self.lastWokeX) + abs(nextY - self.lastWokeY) > 0.004 {
+                if abs(nextX - self.lastWokeX) + abs(nextY - self.lastWokeY) > 0.012 {
                     self.lastWokeX = nextX
                     self.lastWokeY = nextY
                     for handler in self.wakeHandlers.values {
@@ -178,15 +193,18 @@ struct ThemeBackdropView: View {
     let page: ThemePage
     var extraDim: Double = 0
     var isPlaying: Bool = false
+    var activeOverride: Bool? = nil
 
     @ObservedObject private var manager = ThemeManager.shared
     @ObservedObject private var activity = AppActivity.shared
     @ObservedObject private var playerWindow = PlayerWindow.shared
     @State private var isVisible = false
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     var body: some View {
         let resolved = manager.resolve(page)
-        let effectivelyActive = activity.active && isVisible && (page == .player || !playerWindow.visible)
+        let allowed = activeOverride ?? (page == .player || !playerWindow.visible)
+        let effectivelyActive = activity.active && isVisible && allowed && !lowPower
         ZStack {
             Color(resolved.active ? resolved.spec.dimColor : UIColor(Theme.background))
             if resolved.active {
@@ -203,6 +221,9 @@ struct ThemeBackdropView: View {
         }
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .allowsHitTesting(false)
         .ignoresSafeArea()
     }
@@ -277,6 +298,7 @@ private final class ParallaxThemeHostView: UIView {
     private var currentFrameRateTier = 0
     private var lastSkin: TuneSkin?
     private var loadedAssetKey = ""
+    private var pendingAssetWork: DispatchWorkItem?
     private var loadedParticleKey = ""
 
     // 100% GPU-composited CALayers — zero per-frame CPU draw(_:)!
@@ -422,7 +444,8 @@ private final class ParallaxThemeHostView: UIView {
                     self.fgLayer.contents = spec.foregroundAsset.flatMap { UIImage(named: $0)?.cgImage }
                     CATransaction.commit()
                 }
-                DispatchQueue.global(qos: .userInitiated).async {
+                pendingAssetWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
                     let bgImg = spec.posterAsset.flatMap {
                         ThemeImageCache.shared.image(named: $0, blurBucket: blurBucket, saturation: spec.saturation, contrast: spec.contrast)
                     }
@@ -440,6 +463,8 @@ private final class ParallaxThemeHostView: UIView {
                         CATransaction.commit()
                     }
                 }
+                pendingAssetWork = work
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08, execute: work)
             }
         }
 
@@ -563,7 +588,7 @@ private final class ParallaxThemeHostView: UIView {
                 if tier == 1 {
                     link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
                 } else {
-                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 90, preferred: 60)
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
                 }
             }
         }
@@ -575,7 +600,7 @@ private final class ParallaxThemeHostView: UIView {
             stopEffects()
             return
         }
-        let reduce = UIAccessibility.isReduceMotionEnabled
+        let reduce = UIAccessibility.isReduceMotionEnabled || ProcessInfo.processInfo.isLowPowerModeEnabled
         if resolved.config.parallax > 0.01 && !reduce {
             if !motionRetained {
                 motionRetained = true
@@ -741,8 +766,8 @@ private final class ParallaxThemeHostView: UIView {
             releaseVideo()
             return
         }
-        guard appActive, window != nil, aquariumReady, let url = aquariumURL else {
-            queuePlayer?.pause()
+        guard appActive, window != nil, !ProcessInfo.processInfo.isLowPowerModeEnabled, aquariumReady, let url = aquariumURL else {
+            releaseVideo()
             return
         }
         if currentVideoPath != url.path || queuePlayer == nil {
@@ -807,6 +832,8 @@ private final class ParallaxThemeHostView: UIView {
     }
 
     func teardown() {
+        pendingAssetWork?.cancel()
+        pendingAssetWork = nil
         stopEffects()
         releaseVideo()
     }

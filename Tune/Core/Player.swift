@@ -739,7 +739,9 @@ final class Player: NSObject, ObservableObject {
     private func localAudioItem(_ url: URL) async -> AVPlayerItem {
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let item = AVPlayerItem(asset: asset)
-        _ = await audioEffects.install(on: item)
+        if needsAudioTap {
+            _ = await audioEffects.install(on: item)
+        }
         item.audioTimePitchAlgorithm = sound.pitchAlgorithm
         return item
     }
@@ -1929,7 +1931,10 @@ final class Player: NSObject, ObservableObject {
 
     private func tick(_ seconds: Double) {
         guard av.currentItem != nil, seconds.isFinite, seeks == 0 else { return }
-        progress.position = seconds
+        let inBackground = UIApplication.shared.applicationState == .background
+        if !inBackground && (av.rate > 0 || abs(progress.position - seconds) > 0.05) {
+            progress.position = seconds
+        }
         if av.rate > 0 {
             listen?.played += Self.tickInterval
         }

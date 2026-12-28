@@ -30,7 +30,7 @@ struct ThemeSettingsScreen: View {
             resetSection
         }
         .scrollContentBackground(.hidden)
-        .themedScreenBackground(.details)
+        .background(Color(manager.resolve(.details).active ? manager.resolve(.details).spec.dimColor : UIColor(Theme.background)).ignoresSafeArea())
         .navigationTitle("Темы оформления")
         .navigationBarTitleDisplayMode(.inline)
     }

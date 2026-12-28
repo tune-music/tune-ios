@@ -54,7 +54,8 @@ private struct PlayerBackdrop: View {
                 ThemeBackdropView(
                     page: .player,
                     extraDim: lyrics ? 0.28 : 0,
-                    isPlaying: player.isPlaying || player.isBuffering
+                    isPlaying: player.isPlaying || player.isBuffering,
+                    activeOverride: !videoVisible
                 )
             } else {
                 Color(white: 0.05)
